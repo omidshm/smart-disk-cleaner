@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smart Disk Cleaner — Multi-HDD &amp; Media Optimizer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">SD</div>
+      <div>
+        <h1>Smart Disk Cleaner</h1>
+        <p class="subtitle">Multi-HDD Catalog · Duplicate &amp; Version Finder · AV1/HEIC/WebP Optimizer</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="field-inline">
+        <span>Active Disk Filter</span>
+        <select id="volume-filter" aria-label="Filter by disk">
+          <option value="">All Cataloged Disks (Online + Offline)</option>
+        </select>
+      </label>
+      <div class="stat-pill" id="pill-saved">Saved: 0 B</div>
+      <div class="stat-pill warn" id="pill-quarantine">Quarantine: 0 B</div>
+    </div>
+  </header>
+
+  <section class="scan-bar" aria-label="Disk scanner controls">
+    <div class="drive-row">
+      <div class="drive-row-head">
+        <span class="muted">Mounted Disks</span>
+        <div class="queue-quick-actions">
+          <button type="button" class="btn ghost small" id="btn-queue-hdds">Queue All HDDs (Skip SSDs)</button>
+          <button type="button" class="btn ghost small" id="btn-queue-data-drives">Queue All Data Drives (Except C:)</button>
+          <button type="button" class="btn ghost small" id="btn-queue-all-drives">Queue All Drives</button>
+        </div>
+      </div>
+      <div class="drive-sections" id="drive-chips" aria-label="Mounted disks grouped by physical drive"></div>
+    </div>
+
+    <form id="scan-form" class="scan-form">
+      <input id="scan-path" type="text" placeholder="Enter drive or folder path (e.g. E:\)" required aria-label="Drive or folder path">
+      <label class="check-inline">
+        <input type="checkbox" id="scan-cross" checked>
+        <span>Cross-HDD duplicate check</span>
+      </label>
+      <label class="check-inline">
+        <input type="checkbox" id="scan-probe" checked>
+        <span>Inspect images &amp; videos</span>
+      </label>
+      <label class="check-inline">
+        <input type="checkbox" id="scan-shutdown-after">
+        <span>Shutdown PC after scan (60s)</span>
+      </label>
+      <label class="check-inline" title="Use all CPU threads when no heavy apps are running">
+        <input type="checkbox" id="scan-multithread-hash">
+        <span>Turbo Multi-Thread Hash</span>
+      </label>
+      <label class="check-inline" title="Group partitions on the same physical HDD sequentially, scan different physical HDDs in parallel">
+        <input type="checkbox" id="scan-parallel-disks">
+        <span>Parallel Different Physical HDDs</span>
+      </label>
+      <button type="button" class="btn ghost" id="btn-add-queue">+ Add to Queue</button>
+      <button type="submit" class="btn primary" id="btn-scan">Scan Now</button>
+    </form>
+
+    <div id="queue-box" class="queue-box" hidden>
+      <div class="queue-head">
+        <strong id="queue-title">Scan Queue (0)</strong>
+        <div class="queue-head-actions">
+          <button type="button" class="btn ghost small" id="btn-queue-clear">Clear</button>
+          <button type="button" class="btn primary small" id="btn-queue-start">Start Queue</button>
+        </div>
+      </div>
+      <div id="queue-items" class="queue-items"></div>
+    </div>
+
+    <div id="shutdown-banner" class="shutdown-banner" hidden>
+      <span id="shutdown-msg">PC shutdown scheduled in 60 seconds.</span>
+      <button type="button" class="btn danger small" id="btn-abort-shutdown">Abort PC Shutdown</button>
+    </div>
+
+    <div id="job-banner" class="job-banner" hidden>
+      <div class="job-meta">
+        <strong id="job-title">Running…</strong>
+        <span id="job-pct">0%</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="job-fill"></div></div>
+      <div class="job-foot">
+        <span id="job-msg">Working…</span>
+        <button type="button" class="btn ghost small" id="btn-cancel-job">Cancel</button>
+      </div>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Cleaner sections">
+    <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="duplicates">Exact Duplicates</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="similar">Versions &amp; Similar</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="trash">Trash Radar</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="videos">Videos (AV1/HEVC)</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="images">Images (HEIC/WebP/AVIF)</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="diagnostics">Diagnostics</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="quarantine">Quarantine &amp; Settings</button>
+  </nav>
+
+  <main class="main-shell">
+    <!-- OVERVIEW -->
+    <section id="tab-overview" class="tab-panel is-active">
+      <div class="grid-cards">
+        <div class="panel-card">
+          <h2>Cataloged Disks (Online &amp; Offline)</h2>
+          <div id="volumes-list" class="stack-list"></div>
+        </div>
+        <div class="panel-card">
+          <h2>Storage by Category</h2>
+          <div id="categories-list" class="stack-list"></div>
+        </div>
+      </div>
+
+      <div class="grid-cards">
+        <div class="panel-card">
+          <h2>Top Space-Hog Folders</h2>
+          <div id="folders-list" class="stack-list"></div>
+        </div>
+        <div class="panel-card">
+          <h2>Recent Actions</h2>
+          <div id="actions-list" class="stack-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- EXACT DUPLICATES -->
+    <section id="tab-duplicates" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2 id="dupes-heading">Exact Duplicates</h2>
+          <p id="dupes-summary" class="muted">Scan a disk to detect byte-identical files across one or all HDDs.</p>
+        </div>
+        <div class="toolbar-actions">
+          <label class="check-inline">
+            <input type="checkbox" id="dupes-cross" checked>
+            <span>Include Cross-HDD Matches</span>
+          </label>
+          <label class="check-inline" title="Skip .a, .so, .lib, .dll, .h, Android NDK/SDK, toolchains, etc.">
+            <input type="checkbox" id="dupes-hide-sys" checked>
+            <span>Hide System / SDK Libraries</span>
+          </label>
+          <button type="button" class="btn ghost" id="btn-dupes-select-rec">Select Recommended (Page)</button>
+          <button type="button" class="btn ghost" id="btn-dupes-deselect">Clear Page Selection</button>
+          <button type="button" class="btn ghost" id="btn-dupes-hardlink">Replace w/ NTFS Hardlink</button>
+          <button type="button" class="btn danger" id="btn-dupes-clean">Clean Page Selected (0)</button>
+        </div>
+      </div>
+      <div id="dupes-container" class="groups-container"></div>
+      <div class="pager" id="dupes-pager"></div>
+    </section>
+
+    <!-- SIMILAR / VERSIONS -->
+    <section id="tab-similar" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2>Superseded Versions &amp; Similar Names</h2>
+          <p id="similar-summary" class="muted">Groups files like app_v1.0.0.apk vs app_v1.1.0.apk and recommends keeping the newest.</p>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn ghost" id="btn-similar-select-old">Select Older (Page)</button>
+          <button type="button" class="btn ghost" id="btn-similar-deselect">Clear Page Selection</button>
+          <button type="button" class="btn danger" id="btn-similar-clean">Clean Page Selected (0)</button>
+        </div>
+      </div>
+      <div id="similar-container" class="groups-container"></div>
+      <div class="pager" id="similar-pager"></div>
+    </section>
+
+    <!-- TRASH RADAR -->
+    <section id="tab-trash" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2 id="trash-table-title">Likely Trash &amp; Re-downloadable Clutter</h2>
+          <p id="trash-summary" class="muted">Ranked by score × file size (old APKs, setups, public ISOs, extracted archive pairs, temp files).</p>
+        </div>
+        <div class="toolbar-actions">
+          <label class="field-inline">
+            <span>Min Score</span>
+            <select id="trash-min-score">
+              <option value="30">30+</option>
+              <option value="40" selected>40+</option>
+              <option value="60">60+</option>
+              <option value="80">80+</option>
+            </select>
+          </label>
+          <button type="button" class="btn ghost" id="btn-trash-select-all">Select Page</button>
+          <button type="button" class="btn ghost" id="btn-trash-deselect">Clear Page Selection</button>
+          <button type="button" class="btn danger" id="btn-trash-clean">Clean Page Selected (0)</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="trash-table-title" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:44px">Pick</th>
+              <th style="width:78px">Score</th>
+              <th style="width:100px">Size</th>
+              <th>File &amp; Path</th>
+              <th style="width:290px">Why Flagged</th>
+              <th style="width:130px">Disk</th>
+            </tr>
+          </thead>
+          <tbody id="trash-tbody"></tbody>
+        </table>
+      </div>
+      <div class="pager" id="trash-pager"></div>
+    </section>
+
+    <!-- VIDEOS -->
+    <section id="tab-videos" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2 id="videos-table-title">Bloated / Unencoded Videos (1-by-1 Safe Encode)</h2>
+          <p id="videos-summary" class="muted">Targets uncompressed/legacy/high-BPP videos and preserves timestamps &amp; audio.</p>
+        </div>
+        <div class="toolbar-actions wrap">
+          <label class="field-inline">
+            <span>Encoder</span>
+            <select id="vid-encoder">
+              <option value="av1_nvenc">AV1 NVENC (RTX GPU, Fast)</option>
+              <option value="hevc_nvenc">HEVC NVENC (RTX GPU, Fast)</option>
+              <option value="libsvtav1">SVT-AV1 (CPU, Max Compress)</option>
+              <option value="libx265">x265 (CPU)</option>
+            </select>
+          </label>
+          <label class="field-inline">
+            <span>Profile</span>
+            <select id="vid-profile">
+              <option value="near_original">Near-Original (Quality First)</option>
+              <option value="space_saver">Space-Saver (Least Priority)</option>
+            </select>
+          </label>
+          <label class="field-inline">
+            <span>Container</span>
+            <select id="vid-container">
+              <option value="mp4">MP4 (Android/PC Smooth)</option>
+              <option value="mkv">MKV (All Subtitles)</option>
+            </select>
+          </label>
+          <button type="button" class="btn ghost" id="btn-videos-select-all">Select Page</button>
+          <button type="button" class="btn primary" id="btn-videos-encode">Encode Selected 1-by-1</button>
+        </div>
+      </div>
+      <div id="vid-progress-box" class="inline-progress" hidden>
+        <div class="job-meta">
+          <strong id="vid-prog-title">Encoding video…</strong>
+          <span id="vid-prog-pct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="vid-prog-fill"></div></div>
+        <div class="job-foot">
+          <span id="vid-prog-msg">Preparing FFmpeg…</span>
+          <button type="button" class="btn ghost small" id="btn-vid-cancel">Cancel</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="videos-table-title" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:44px">Pick</th>
+              <th style="width:76px">Preview</th>
+              <th>Video File</th>
+              <th style="width:148px">Codec · Res</th>
+              <th style="width:96px">Current</th>
+              <th style="width:104px">Est. Save</th>
+              <th style="width:104px">Disk</th>
+              <th style="width:72px">Open</th>
+            </tr>
+          </thead>
+          <tbody id="videos-tbody"></tbody>
+        </table>
+      </div>
+      <div class="pager" id="videos-pager"></div>
+    </section>
+
+    <!-- IMAGES -->
+    <section id="tab-images" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2 id="images-table-title">Bloated Photos &amp; Uncompressed Images (1-by-1 Safe Compress)</h2>
+          <p id="images-summary" class="muted">Shrinks bloated phone camera photos, PNG screenshots, and BMP/TIFF while preserving EXIF &amp; timestamps.</p>
+        </div>
+        <div class="toolbar-actions wrap">
+          <label class="field-inline">
+            <span>Target Format</span>
+            <select id="img-format">
+              <option value="auto">Auto (HEIC Photos + WebP PNGs)</option>
+              <option value="heic">HEIC (Fast &amp; Smooth Phone Native)</option>
+              <option value="webp">WebP (TinyPNG-like Universal)</option>
+              <option value="avif">AVIF (Smallest File Size)</option>
+              <option value="jpeg">Optimized JPEG (Keep .jpg)</option>
+            </select>
+          </label>
+          <label class="field-inline">
+            <span>Profile</span>
+            <select id="img-profile">
+              <option value="near_original">Near-Original (SSIM Verified)</option>
+              <option value="space_saver">Space-Saver (Max Shrink)</option>
+            </select>
+          </label>
+          <button type="button" class="btn ghost" id="btn-images-select-all">Select Page</button>
+          <button type="button" class="btn primary" id="btn-images-compress">Compress Selected 1-by-1</button>
+        </div>
+      </div>
+      <div id="img-progress-box" class="inline-progress" hidden>
+        <div class="job-meta">
+          <strong id="img-prog-title">Compressing images…</strong>
+          <span id="img-prog-pct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="img-prog-fill"></div></div>
+        <div class="job-foot">
+          <span id="img-prog-msg">Starting…</span>
+          <button type="button" class="btn ghost small" id="btn-img-cancel">Cancel</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="images-table-title" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:44px">Pick</th>
+              <th style="width:76px">Thumb</th>
+              <th>Image File</th>
+              <th style="width:140px">Format · Res</th>
+              <th style="width:96px">Current</th>
+              <th style="width:104px">Est. Save</th>
+              <th style="width:104px">Disk</th>
+              <th style="width:72px">Open</th>
+            </tr>
+          </thead>
+          <tbody id="images-tbody"></tbody>
+        </table>
+      </div>
+      <div class="pager" id="images-pager"></div>
+    </section>
+
+    <!-- DIAGNOSTICS -->
+    <section id="tab-diagnostics" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2>Disk Health &amp; SMART Diagnostics</h2>
+          <p id="diag-summary" class="muted">Inspect SSD remaining life, temperature, power-on hours, wear, and drive error counters.</p>
+        </div>
+        <div class="toolbar-actions">
+          <span id="diag-mode-pill" class="badge">Checking mode…</span>
+          <button type="button" class="btn primary" id="btn-diag-refresh">Refresh Diagnostics</button>
+        </div>
+      </div>
+      <div id="diag-grid" class="diag-grid"></div>
+    </section>
+
+    <!-- QUARANTINE & SETTINGS -->
+    <section id="tab-quarantine" class="tab-panel inactive">
+      <div class="grid-cards">
+        <div class="panel-card">
+          <h2>Safety &amp; Low-Space Settings (~20 GB Buffer Ready)</h2>
+          <form id="settings-form" class="settings-form">
+            <label>
+              <span>Safety Mode</span>
+              <select id="set-safety-mode">
+                <option value="rolling">Rolling Quarantine Buffer (Auto-cap GB)</option>
+                <option value="strict">Strict 1-by-1 Verified Swap (Zero Buffer)</option>
+                <option value="quarantine">Keep All in Quarantine Until Manual Flush</option>
+              </select>
+            </label>
+            <label>
+              <span>Rolling Quarantine Cap (GB)</span>
+              <input type="number" id="set-buffer-gb" min="0.5" max="100" step="0.5">
+            </label>
+            <label>
+              <span>Cross-Drive Temp Staging Directory (optional, recommended for &lt;25 GB free drives)</span>
+              <input type="text" id="set-staging-dir" placeholder="Auto (uses C: temp if target drive &lt;25 GB free)">
+            </label>
+            <label>
+              <span>Protected Folders (never touch, one path per line)</span>
+              <textarea id="set-protected" rows="3" placeholder="E:\Family\Originals"></textarea>
+            </label>
+            <label>
+              <span>Priority Keep Folders (preferred original for duplicates, one per line)</span>
+              <textarea id="set-priority" rows="3" placeholder="E:\Archive"></textarea>
+            </label>
+            <label>
+              <span>Whitelisted / Ignored Folders (skipped in Duplicates, Similar &amp; Trash, one per line)</span>
+              <textarea id="set-whitelisted-paths" rows="3" placeholder="E:\android-ndk-r20b"></textarea>
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="set-hide-sys-libs">
+              <span>Auto-Detect &amp; Hide System / SDK / Compiler Libraries (.a, .so, .dll, NDK, sysroot)</span>
+            </label>
+            <label>
+              <span>Minimum Duplicate File Size</span>
+              <select id="set-min-dup-bytes">
+                <option value="1024">1 KB (Check almost all files)</option>
+                <option value="102400">100 KB (Skip tiny config/cache files — Faster)</option>
+                <option value="1048576">1 MB (Large files only — Much Faster on HDD)</option>
+              </select>
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="set-multithread-hash">
+              <span>Turbo Multi-Thread Hashing (recommended when PC is idle)</span>
+            </label>
+            <label>
+              <span>Hashing Worker Threads</span>
+              <input type="number" id="set-hash-threads" min="2" max="16" step="1">
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="set-parallel-disks">
+              <span>Parallel Scan Across Different Physical Disks (sequential on same physical HDD)</span>
+            </label>
+            <label class="check-inline">
+              <input type="checkbox" id="set-debug-logs">
+              <span>Show Detailed Debug Logs in Python Terminal</span>
+            </label>
+            <button type="submit" class="btn primary">Save Settings</button>
+          </form>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-head-row">
+            <h2>Quarantine Buffer &amp; Whitelisted Groups</h2>
+            <div style="display:flex;gap:0.45rem;flex-wrap:wrap">
+              <button type="button" class="btn ghost small" id="btn-clear-whitelist">Clear Whitelisted Groups</button>
+              <button type="button" class="btn danger small" id="btn-flush-quarantine">Empty All Quarantine</button>
+            </div>
+          </div>
+          <p id="whitelist-summary" class="muted" style="margin-bottom:0.45rem"></p>
+          <p id="quarantine-summary" class="muted"></p>
+          <div id="quarantine-list" class="stack-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" closedby="any">
+    <h1 id="confirm-title">Confirm Action</h1>
+    <p id="confirm-body"></p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn ghost" autofocus>Cancel</button>
+      <button type="submit" value="confirm" class="btn danger" id="confirm-ok-btn">Proceed</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

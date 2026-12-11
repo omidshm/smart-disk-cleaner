@@ -1,0 +1,29 @@
+# Local runtime catalog, thumbnails, and user settings (never commit personal disk data)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Quarantine & staging folders
+_SMART_CLEANER_QUARANTINE/
+staging/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Logs & OS clutter
+*.log
+Thumbs.db
+.DS_Store
+Desktop.ini

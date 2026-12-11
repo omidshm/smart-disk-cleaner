@@ -19,6 +19,25 @@ from core.video_analyzer import probe_video
 
 MP4_SAFE_AUDIO = frozenset({"aac", "mp3", "ac3", "eac3", "opus", "alac", "flac"})
 MKV_SAFE_AUDIO = frozenset({"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "flac", "dts", "truehd"})
+KNOWN_VIDEO_ENCODERS = ("av1_nvenc", "hevc_nvenc", "libsvtav1", "libx265")
+
+
+def _build_encoded_output_path(src_path: Path, encoder: str, container: str) -> Path:
+    """Build output path `<stem>.<encoder>.<container>` without clobbering unrelated files."""
+    clean_encoder = re.sub(r"[^A-Za-z0-9_-]+", "_", encoder).strip("_") or "encoded"
+    stem = src_path.stem
+    for known in KNOWN_VIDEO_ENCODERS:
+        tag = f".{known}"
+        if stem.lower().endswith(tag):
+            stem = stem[: -len(tag)]
+            break
+
+    candidate = src_path.with_name(f"{stem}.{clean_encoder}.{container}")
+    if candidate != src_path and candidate.exists():
+        candidate = src_path.with_name(f"{stem}_encoded.{clean_encoder}.{container}")
+        while candidate != src_path and candidate.exists():
+            candidate = src_path.with_name(f"{stem}_{uuid.uuid4().hex[:6]}.{clean_encoder}.{container}")
+    return candidate
 
 
 def _build_video_args(encoder: str, profile: str, meta: dict[str, Any]) -> list[str]:
@@ -294,9 +313,7 @@ def encode_single_video(
 
     # Preserve timestamps and perform atomic swap
     copy_timestamps(src_stat, temp_out)
-    final_path = src_path.with_suffix(f".{container}")
-    if final_path != src_path and final_path.exists():
-        final_path = src_path.with_name(f"{src_path.stem}_encoded.{container}")
+    final_path = _build_encoded_output_path(src_path, encoder, container)
 
     dispose_original(
         src_path=src_path,

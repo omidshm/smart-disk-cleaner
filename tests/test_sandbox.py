@@ -248,6 +248,7 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
         self.assertEqual(res_vid["status"], "encoded")
         self.assertGreater(res_vid["saved_pct"], 25.0)
         new_vid = Path(res_vid["new_path"])
+        self.assertEqual(new_vid.name, "VID_bloated.av1_nvenc.mp4")
         self.assertTrue(new_vid.exists())
         self.assertAlmostEqual(new_vid.stat().st_mtime_ns / 1e9, orig_vid_mtime / 1e9, delta=2.0)
 
@@ -408,6 +409,7 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
             st_vid = post_and_wait("/api/videos/encode", {"file_ids": [vid_id], "encoder": "av1_nvenc", "profile": "near_original", "container": "mp4"})
             self.assertEqual(st_vid["phase"], "completed")
             self.assertGreater(st_vid["bytes_saved"], 0)
+            self.assertTrue((media_dir / "clip.av1_nvenc.mp4").exists())
 
             from unittest.mock import patch
             with patch("ui.server.os.startfile") as mock_open, patch("ui.server.subprocess.Popen") as mock_popen:
@@ -580,6 +582,40 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_video_encoded_filename_format(self) -> None:
+        from core.video_encoder import _build_encoded_output_path
+
+        vid_dir = self.disk_a / "EncodeNames"
+        vid_dir.mkdir(parents=True, exist_ok=True)
+
+        self.assertEqual(
+            _build_encoded_output_path(vid_dir / "movie.avi", "av1_nvenc", "mp4").name,
+            "movie.av1_nvenc.mp4",
+        )
+        self.assertEqual(
+            _build_encoded_output_path(vid_dir / "my.trip.2025.mov", "hevc_nvenc", "mkv").name,
+            "my.trip.2025.hevc_nvenc.mkv",
+        )
+        # Re-encoding an already tagged file replaces the old encoder tag instead of stacking
+        self.assertEqual(
+            _build_encoded_output_path(vid_dir / "clip.hevc_nvenc.mp4", "libsvtav1", "mp4").name,
+            "clip.libsvtav1.mp4",
+        )
+        # Re-encoding with the same encoder targets the same filename for atomic replacement
+        same_enc = vid_dir / "clip.av1_nvenc.mp4"
+        same_enc.write_bytes(b"x")
+        self.assertEqual(
+            _build_encoded_output_path(same_enc, "av1_nvenc", "mp4"),
+            same_enc,
+        )
+        # Collision with an unrelated pre-existing encoded file avoids overwriting it
+        src_avi = vid_dir / "clip.avi"
+        src_avi.write_bytes(b"orig")
+        self.assertEqual(
+            _build_encoded_output_path(src_avi, "av1_nvenc", "mp4").name,
+            "clip_encoded.av1_nvenc.mp4",
+        )
 
 
 if __name__ == "__main__":

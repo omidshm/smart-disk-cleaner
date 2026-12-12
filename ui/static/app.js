@@ -211,8 +211,8 @@ function renderQueue(q) {
     return;
   }
   box.hidden = false;
-  document.getElementById("queue-title").textContent = `Scan Queue (${items.length} item${items.length === 1 ? "" : "s"}, ${q.pending_count} pending)`;
-  document.getElementById("btn-queue-start").disabled = Boolean(q.job_running) || q.pending_count === 0;
+  document.getElementById("queue-title").textContent = `Scan Queue (${items.length} item${items.length === 1 ? "" : "s"}, ${q.pending_count} pending${q.armed ? " · armed" : ""})`;
+  document.getElementById("btn-queue-start").disabled = Boolean(q.job_running && q.armed) || q.pending_count === 0;
 
   const listEl = document.getElementById("queue-items");
   listEl.innerHTML = items.map((it, idx) => {
@@ -1142,7 +1142,7 @@ async function pollJobStatus() {
       imgBox.hidden = true;
     }
 
-    if (st.job_type === "scan_queue" || st.job_type === "scan") {
+    if (st.job_type === "scan_queue" || st.job_type === "scan" || st.queue_pending > 0) {
       loadQueue();
     }
     if (st.job_type === "encode_videos" || st.video_queue_total > 0) {
@@ -1231,7 +1231,7 @@ function wireEvents() {
     const target_path = document.getElementById("scan-path").value.trim();
     if (!target_path) return;
     try {
-      await api("/api/jobs/scan", {
+      const res = await api("/api/jobs/scan", {
         method: "POST",
         body: JSON.stringify({
           target_path,
@@ -1240,6 +1240,10 @@ function wireEvents() {
           shutdown_after: document.getElementById("scan-shutdown-after").checked,
         }),
       });
+      if (res.queue) renderQueue(res.queue);
+      if (res.queued && !res.started) {
+        showToast(`Queued scan for ${target_path} — will start after current job.`);
+      }
       pollJobStatus();
     } catch (err) {
       showToast(err.message);
@@ -1264,7 +1268,7 @@ function wireEvents() {
   });
   document.getElementById("btn-queue-start").addEventListener("click", async () => {
     try {
-      await api("/api/queue/start", {
+      const res = await api("/api/queue/start", {
         method: "POST",
         body: JSON.stringify({
           cross_drive: document.getElementById("scan-cross").checked,
@@ -1273,6 +1277,10 @@ function wireEvents() {
           parallel_physical_disks: document.getElementById("scan-parallel-disks").checked,
         }),
       });
+      if (res.queue) renderQueue(res.queue);
+      if (res.queued && !res.started) {
+        showToast("Scan queue armed — will start after current job.");
+      }
       pollJobStatus();
     } catch (err) {
       showToast(err.message);

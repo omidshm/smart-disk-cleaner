@@ -978,6 +978,134 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_scan_plus_encode_cross_queue_and_shutdown_after_all_jobs(self) -> None:
+        from unittest.mock import patch
+        from core.power import schedule_windows_shutdown
+
+        pre_dir = self.disk_a / "PreMedia"
+        scan1 = self.disk_a / "Scan1"
+        scan2 = self.disk_a / "Scan2"
+        scan3 = self.disk_a / "Scan3"
+        for d in (pre_dir, scan1, scan2, scan3):
+            d.mkdir(parents=True, exist_ok=True)
+
+        pre_vid = pre_dir / "pre_vid.avi"
+        pre_img = pre_dir / "pre_img.bmp"
+        _make_test_video(pre_vid, codec="mjpeg", duration=2, extra=["-q:v", "2"])
+        _make_textured_image(pre_img, (1000, 800), "BMP")
+        _make_test_video(scan1 / "s1_vid.avi", codec="mjpeg", duration=1, extra=["-q:v", "2"])
+        (scan2 / "s2.txt").write_bytes(b"scan2-content")
+        (scan3 / "s3.txt").write_bytes(b"scan3-content")
+
+        scan_directory(pre_dir, self.db, self.settings, volume_override=self.vol_a)
+        analyze_videos_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+        analyze_images_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+        vid_id = query_video_candidates(self.db, volume_id=self.vol_a.volume_id)["items"][0]["id"]
+        img_id = query_image_candidates(self.db, volume_id=self.vol_a.volume_id)["items"][0]["id"]
+
+        shutdown_snapshots: list[dict] = []
+
+        def spy_shutdown(delay_seconds: int = 60, dry_run: bool = False):
+            with self.db.connect() as conn:
+                rels = [r["rel_path"] for r in conn.execute("SELECT rel_path FROM files").fetchall()]
+            shutdown_snapshots.append({
+                "vid_exists": (pre_dir / "pre_vid.av1_nvenc.mp4").exists(),
+                "img_exists": (pre_dir / "pre_img.webp").exists(),
+                "scan2_indexed": any("Scan2" in p for p in rels),
+                "scan3_indexed": any("Scan3" in p for p in rels),
+            })
+            return schedule_windows_shutdown(delay_seconds=delay_seconds, dry_run=dry_run)
+
+        server = start_ui_server(host="127.0.0.1", port=0, db_path=self.db_path, dry_run_power=True)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        def post_json(ep: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{ep}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                return json.loads(resp.read().decode("utf-8"))
+
+        def get_json(ep: str) -> dict:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            with patch("ui.server.schedule_windows_shutdown", side_effect=spy_shutdown):
+                # Start Scan1 with shutdown_after=True
+                r_scan1 = post_json("/api/jobs/scan", {
+                    "target_path": str(scan1),
+                    "cross_drive": False,
+                    "probe_media": True,
+                    "shutdown_after": True,
+                })
+                self.assertTrue(r_scan1["started"])
+
+                # While Scan1 (or queued work) is running, queue Scan2 via /api/jobs/scan,
+                # Scan3 via /api/queue/add + /api/queue/start, plus video encode + image compress!
+                r_scan2 = post_json("/api/jobs/scan", {
+                    "target_path": str(scan2),
+                    "cross_drive": False,
+                    "probe_media": False,
+                })
+                self.assertTrue(r_scan2["ok"])
+
+                post_json("/api/queue/add", {"paths": [str(scan3)]})
+                r_qstart = post_json("/api/queue/start", {
+                    "cross_drive": False,
+                    "probe_media": False,
+                })
+                self.assertTrue(r_qstart["ok"])
+
+                r_vid = post_json("/api/videos/encode", {
+                    "file_ids": [vid_id],
+                    "encoder": "av1_nvenc",
+                    "profile": "near_original",
+                    "container": "mp4",
+                })
+                self.assertTrue(r_vid["queued"])
+
+                r_img = post_json("/api/images/compress", {
+                    "file_ids": [img_id],
+                    "format": "webp",
+                    "profile": "near_original",
+                })
+                self.assertTrue(r_img["queued"])
+
+                deadline = time.time() + 45.0
+                status = {}
+                while time.time() < deadline:
+                    status = get_json("/api/jobs/status")
+                    if (
+                        not status["running"]
+                        and status["queue_pending"] == 0
+                        and status["video_queue_pending"] == 0
+                        and status["image_queue_pending"] == 0
+                    ):
+                        break
+                    time.sleep(0.15)
+
+                self.assertFalse(status["running"])
+                self.assertEqual(status["phase"], "completed")
+                self.assertTrue(status["shutdown_scheduled"])
+                self.assertIn("shutdown /s /t 60", status["shutdown_message"])
+
+                # Verify shutdown ran exactly ONCE, and ONLY AFTER scan + video + image jobs all finished!
+                self.assertEqual(len(shutdown_snapshots), 1)
+                self.assertTrue(shutdown_snapshots[0]["vid_exists"])
+                self.assertTrue(shutdown_snapshots[0]["img_exists"])
+                self.assertTrue(shutdown_snapshots[0]["scan2_indexed"])
+                self.assertTrue(shutdown_snapshots[0]["scan3_indexed"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

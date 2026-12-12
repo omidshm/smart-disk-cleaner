@@ -123,9 +123,9 @@ flowchart LR
 | `GET` | `/api/history/export` | Export filtered change history as CSV or JSON (`format=csv\|json`) |
 | `GET`/`POST` | `/api/settings` | Read/save `CleanerSettings` (`data/settings.json`) |
 | `GET` | `/api/jobs/status` | Active background job progress, `item_percent`, `bytes_saved`, shutdown state |
-| `POST` | `/api/jobs/scan` | Run full scan pipeline on one target path |
+| `POST` | `/api/jobs/scan` | Run full scan pipeline on one target path (auto-queues if another job is active) |
 | `POST` | `/api/jobs/cancel` | Cancel running job & pending queue items, disable pending shutdown |
-| `POST` | `/api/jobs/shutdown-after` | Toggle `shutdown_after` live |
+| `POST` | `/api/jobs/shutdown-after` | Toggle `shutdown_after` live (schedules Windows shutdown after all queued jobs finish) |
 | `POST` | `/api/queue/add`, `/remove`, `/clear`, `/start` | Manage and execute multi-drive scan queue |
 | `POST` | `/api/power/abort-shutdown` | Run `shutdown /a` on Windows |
 | `POST` | `/api/files/cleanup` | Quarantine, strict-delete, or NTFS-hardlink selected `file_ids` |

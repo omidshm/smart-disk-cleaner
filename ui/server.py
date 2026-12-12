@@ -53,15 +53,26 @@ from core.video_encoder import encode_single_video
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+def _job_produced_work(job_type: str, res: Any) -> bool:
+    if not isinstance(res, dict):
+        return True
+    if job_type == "scan_queue":
+        return int(res.get("completed") or 0) > 0
+    if job_type in ("encode_videos", "compress_images"):
+        return int(res.get("count") or 0) > 0
+    return True
+
+
 class JobManager:
     """Single active background worker with live progress polling, chaining, and cancellation."""
 
-    def __init__(self, next_job_provider: Any = None) -> None:
+    def __init__(self, next_job_provider: Any = None, on_all_done: Any = None) -> None:
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active: bool = False
         self._next_job_provider = next_job_provider
+        self._on_all_done = on_all_done
         self.state: dict[str, Any] = {
             "running": False,
             "job_type": "",
@@ -113,17 +124,22 @@ class JobManager:
             def runner(initial_type: str = job_type, initial_fn: Any = target_fn) -> None:
                 cur_type = initial_type
                 cur_fn = initial_fn
+                any_succeeded = False
                 while True:
                     try:
                         res = cur_fn(self._update, self._cancel_event)
                         with self._lock:
                             was_cancelled = self._cancel_event.is_set()
+                            if not was_cancelled and _job_produced_work(cur_type, res):
+                                any_succeeded = True
                             nxt = self._next_job_provider() if (not was_cancelled and self._next_job_provider) else None
                             if nxt:
                                 cur_type, cur_fn = nxt
                                 self._reset_state_locked(cur_type)
                                 log.info("[job] Chaining queued job '%s'", cur_type)
                                 continue
+                            if self._on_all_done:
+                                self._on_all_done(was_cancelled, any_succeeded)
                             self._active = False
                             self._thread = None
                             self.state["running"] = False
@@ -144,6 +160,8 @@ class JobManager:
                                 self._reset_state_locked(cur_type)
                                 log.info("[job] Chaining queued job '%s' after error", cur_type)
                                 continue
+                            if self._on_all_done:
+                                self._on_all_done(was_cancelled, any_succeeded)
                             self._active = False
                             self._thread = None
                             self.state["running"] = False
@@ -234,16 +252,28 @@ class ScanQueueManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.items: list[dict[str, Any]] = []
+        self.armed: bool = False
+        self.run_options: dict[str, Any] = {
+            "cross_drive": True,
+            "probe_media": True,
+            "parallel_physical_disks": False,
+        }
         self.shutdown_after: bool = False
         self.shutdown_scheduled: bool = False
         self.shutdown_message: str = ""
 
-    def add_paths(self, paths: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    def add_paths(
+        self,
+        paths: list[str],
+        cross_drive: bool | None = None,
+        probe_media: bool | None = None,
+        auto_start: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         added: list[dict[str, Any]] = []
         rejected: list[str] = []
         with self._lock:
-            active_norm = {
-                str(Path(it["path"]).resolve()).lower()
+            active_by_norm = {
+                str(Path(it["path"]).resolve()).lower(): it
                 for it in self.items
                 if it["status"] in ("pending", "running")
             }
@@ -256,7 +286,14 @@ class ScanQueueManager:
                     rejected.append(raw_s)
                     continue
                 norm_key = str(p.resolve()).lower()
-                if norm_key in active_norm:
+                existing = active_by_norm.get(norm_key)
+                if existing is not None:
+                    if auto_start and existing["status"] == "pending":
+                        existing["auto_start"] = True
+                        if cross_drive is not None:
+                            existing["cross_drive"] = cross_drive
+                        if probe_media is not None:
+                            existing["probe_media"] = probe_media
                     continue
                 entry = {
                     "id": uuid.uuid4().hex[:10],
@@ -264,11 +301,38 @@ class ScanQueueManager:
                     "status": "pending",
                     "message": "Queued",
                     "files_scanned": 0,
+                    "cross_drive": cross_drive,
+                    "probe_media": probe_media,
+                    "auto_start": bool(auto_start),
                 }
                 self.items.append(entry)
-                active_norm.add(norm_key)
+                active_by_norm[norm_key] = entry
                 added.append(dict(entry))
         return added, rejected
+
+    def arm(self, cross_drive: bool = True, probe_media: bool = True, parallel_disks: bool = False) -> None:
+        with self._lock:
+            self.armed = True
+            self.run_options = {
+                "cross_drive": bool(cross_drive),
+                "probe_media": bool(probe_media),
+                "parallel_physical_disks": bool(parallel_disks),
+            }
+
+    def disarm(self) -> None:
+        with self._lock:
+            self.armed = False
+
+    def get_run_options(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.run_options)
+
+    def has_runnable(self) -> bool:
+        with self._lock:
+            for it in self.items:
+                if it["status"] == "pending" and (self.armed or it.get("auto_start")):
+                    return True
+            return False
 
     def remove(self, item_id: str) -> bool:
         with self._lock:
@@ -280,10 +344,10 @@ class ScanQueueManager:
         with self._lock:
             self.items = [it for it in self.items if it["status"] == "running"]
 
-    def pop_next_pending(self) -> dict[str, Any] | None:
+    def pop_next_pending(self, only_runnable: bool = False) -> dict[str, Any] | None:
         with self._lock:
             for it in self.items:
-                if it["status"] == "pending":
+                if it["status"] == "pending" and (not only_runnable or self.armed or it.get("auto_start")):
                     it["status"] = "running"
                     it["message"] = "Scanning..."
                     return dict(it)
@@ -304,6 +368,7 @@ class ScanQueueManager:
                 if it["status"] in ("pending", "running"):
                     it["status"] = "cancelled"
                     it["message"] = "Cancelled"
+            self.armed = False
             self.shutdown_after = False
 
     def set_shutdown_after(self, enabled: bool) -> None:
@@ -320,6 +385,7 @@ class ScanQueueManager:
             return {
                 "items": [dict(it) for it in self.items],
                 "pending_count": sum(1 for it in self.items if it["status"] == "pending"),
+                "armed": self.armed,
                 "shutdown_after": self.shutdown_after,
                 "shutdown_scheduled": self.shutdown_scheduled,
                 "shutdown_message": self.shutdown_message,
@@ -433,15 +499,170 @@ class AppContext:
         self.queue = ScanQueueManager()
         self.video_queue = EncodeQueueManager("video")
         self.image_queue = EncodeQueueManager("image")
-        self.jobs = JobManager(next_job_provider=self._next_queued_job)
+        self.jobs = JobManager(
+            next_job_provider=self._next_queued_job,
+            on_all_done=self._on_all_jobs_done,
+        )
         self.dry_run_power = dry_run_power
 
     def _next_queued_job(self) -> tuple[str, Any] | None:
+        if self.queue.has_runnable():
+            return ("scan_queue", self.run_scan_queue)
         if self.video_queue.pending_count() > 0:
             return ("encode_videos", self.run_video_queue)
         if self.image_queue.pending_count() > 0:
             return ("compress_images", self.run_image_queue)
         return None
+
+    def _on_all_jobs_done(self, was_cancelled: bool, any_succeeded: bool) -> None:
+        if was_cancelled or not any_succeeded:
+            return
+        if not self.queue.snapshot()["shutdown_after"]:
+            return
+        self.db.checkpoint()
+        ok, msg = schedule_windows_shutdown(delay_seconds=60, dry_run=self.dry_run_power)
+        self.queue.set_shutdown_result(ok, msg)
+        get_logger().info("[power] %s", msg)
+
+    def run_scan_queue(self, update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        log = get_logger()
+        opts = self.queue.get_run_options()
+        default_cross = bool(opts.get("cross_drive", True))
+        default_probe = bool(opts.get("probe_media", True))
+        parallel_disks = bool(opts.get("parallel_physical_disks", self.settings.parallel_physical_disks))
+        results: list[dict[str, Any]] = []
+        completed = 0
+        progress_lock = threading.Lock()
+
+        try:
+            if parallel_disks:
+                lanes: dict[str, list[dict[str, Any]]] = {}
+                while True:
+                    it = self.queue.pop_next_pending(only_runnable=True)
+                    if not it:
+                        break
+                    pd = get_physical_disk_number(it["path"])
+                    lane_key = f"disk:{pd}" if pd is not None else f"path:{Path(it['path']).drive or it['path']}"
+                    lanes.setdefault(lane_key, []).append(it)
+
+                total_items = sum(len(v) for v in lanes.values())
+                log.info(
+                    "[queue] Parallel physical-disk scan started: %d item(s) across %d physical disk lane(s): %s",
+                    total_items, len(lanes), {k: [x["path"] for x in v] for k, v in lanes.items()},
+                )
+                update({
+                    "phase": "parallel_queue",
+                    "done": 0,
+                    "total": total_items,
+                    "message": f"Scanning {total_items} item(s) across {len(lanes)} physical disk(s) in parallel...",
+                })
+
+                def run_lane(lane_key: str, lane_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    nonlocal completed
+                    lane_res: list[dict[str, Any]] = []
+                    for it in lane_items:
+                        if cancel_ev.is_set():
+                            self.queue.mark_item(it["id"], "cancelled", "Cancelled")
+                            break
+                        target = it["path"]
+                        item_cross = default_cross if it.get("cross_drive") is None else bool(it["cross_drive"])
+                        item_probe = default_probe if it.get("probe_media") is None else bool(it["probe_media"])
+                        try:
+                            def lane_cb(patch: dict[str, Any], _t: str = target, _lk: str = lane_key) -> None:
+                                with progress_lock:
+                                    msg = patch.get("message") or patch.get("phase", "scanning")
+                                    update({
+                                        "phase": patch.get("phase", "scanning"),
+                                        "done": completed,
+                                        "total": total_items,
+                                        "message": f"[{_lk}] {msg}",
+                                    })
+
+                            res = run_full_scan_pipeline(
+                                target, self.db, self.settings,
+                                cross_drive=item_cross, probe_media=item_probe,
+                                progress_cb=lane_cb, cancel_event=cancel_ev,
+                            )
+                            if cancel_ev.is_set():
+                                self.queue.mark_item(it["id"], "cancelled", "Cancelled", res.get("files_scanned", 0))
+                                break
+                            self.queue.mark_item(it["id"], "done", f"{res.get('files_scanned', 0)} files", res.get("files_scanned", 0))
+                            with progress_lock:
+                                completed += 1
+                                update({"done": completed, "total": total_items})
+                            lane_res.append({"path": target, **res})
+                        except Exception as exc:
+                            log.exception("[queue] Lane %s error on %s: %s", lane_key, target, exc)
+                            self.queue.mark_item(it["id"], "error", str(exc))
+                            lane_res.append({"path": target, "error": str(exc)})
+                    return lane_res
+
+                if lanes:
+                    with ThreadPoolExecutor(max_workers=max(1, len(lanes))) as pool:
+                        futs = [pool.submit(run_lane, k, v) for k, v in lanes.items()]
+                        for f in as_completed(futs):
+                            results.extend(f.result())
+
+                if not cancel_ev.is_set() and default_cross and completed > 1:
+                    update({"phase": "cross_hash", "message": "Finalizing cross-HDD duplicate hashes..."})
+                    run_duplicate_hashing(self.db, self.settings, volume_id=None, cross_drive=True, progress_cb=update, cancel_event=cancel_ev)
+            else:
+                while not cancel_ev.is_set():
+                    item = self.queue.pop_next_pending(only_runnable=True)
+                    if not item:
+                        break
+                    target = item["path"]
+                    item_cross = default_cross if item.get("cross_drive") is None else bool(item["cross_drive"])
+                    item_probe = default_probe if item.get("probe_media") is None else bool(item["probe_media"])
+                    q_snap = self.queue.snapshot()
+                    total_hint = completed + 1 + q_snap["pending_count"]
+                    update({
+                        "phase": "queue",
+                        "done": completed,
+                        "total": total_hint,
+                        "message": f"[Queue {completed + 1}/{total_hint}] Scanning {target}...",
+                    })
+                    try:
+                        def sub_progress(patch: dict[str, Any], _t: str = target, _c: int = completed) -> None:
+                            rem = self.queue.snapshot()["pending_count"]
+                            tot = _c + 1 + rem
+                            msg = patch.get("message") or f"{patch.get('phase', 'working')} ({_t})"
+                            update({
+                                "phase": patch.get("phase", "scanning"),
+                                "done": _c,
+                                "total": tot,
+                                "message": f"[Queue {_c + 1}/{tot}] {msg}",
+                            })
+
+                        res = run_full_scan_pipeline(
+                            target, self.db, self.settings,
+                            cross_drive=item_cross, probe_media=item_probe,
+                            progress_cb=sub_progress, cancel_event=cancel_ev,
+                        )
+                        if cancel_ev.is_set():
+                            self.queue.mark_item(item["id"], "cancelled", "Cancelled", res.get("files_scanned", 0))
+                            break
+                        self.queue.mark_item(
+                            item["id"], "done",
+                            f"{res.get('files_scanned', 0)} files",
+                            res.get("files_scanned", 0),
+                        )
+                        completed += 1
+                        results.append({"path": target, **res})
+                    except Exception as exc:
+                        log.exception("[queue] Error on %s: %s", target, exc)
+                        self.queue.mark_item(item["id"], "error", str(exc))
+                        results.append({"path": target, "error": str(exc)})
+        finally:
+            self.queue.disarm()
+
+        return {"completed": completed, "results": results}
+
+    def start_scan_queue(self) -> bool:
+        if not self.queue.has_runnable():
+            return False
+        self.queue.set_shutdown_result(False, "")
+        return self.jobs.start("scan_queue", self.run_scan_queue)
 
     def lookup_file_labels(self, file_ids: list[int]) -> dict[int, dict[str, str]]:
         if not file_ids:
@@ -582,11 +803,13 @@ class AppContext:
     def start_video_queue(self) -> bool:
         if self.video_queue.pending_count() == 0:
             return False
+        self.queue.set_shutdown_result(False, "")
         return self.jobs.start("encode_videos", self.run_video_queue)
 
     def start_image_queue(self) -> bool:
         if self.image_queue.pending_count() == 0:
             return False
+        self.queue.set_shutdown_result(False, "")
         return self.jobs.start("compress_images", self.run_image_queue)
 
 
@@ -1113,140 +1336,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"error": "Scan queue is empty"}, status=400)
                     return
 
-                def run_scan_queue(update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
-                    log = get_logger()
-                    results: list[dict[str, Any]] = []
-                    completed = 0
-                    progress_lock = threading.Lock()
-
-                    if parallel_disks:
-                        # Drain current pending items and group by physical disk so same physical HDD runs sequentially,
-                        # while different physical HDDs run in parallel!
-                        lanes: dict[str, list[dict[str, Any]]] = {}
-                        while True:
-                            it = ctx.queue.pop_next_pending()
-                            if not it:
-                                break
-                            pd = get_physical_disk_number(it["path"])
-                            lane_key = f"disk:{pd}" if pd is not None else f"path:{Path(it['path']).drive or it['path']}"
-                            lanes.setdefault(lane_key, []).append(it)
-
-                        total_items = sum(len(v) for v in lanes.values())
-                        log.info("[queue] Parallel physical-disk scan started: %d item(s) across %d physical disk lane(s): %s",
-                                 total_items, len(lanes), {k: [x["path"] for x in v] for k, v in lanes.items()})
-                        update({
-                            "phase": "parallel_queue",
-                            "done": 0,
-                            "total": total_items,
-                            "message": f"Scanning {total_items} item(s) across {len(lanes)} physical disk(s) in parallel...",
-                        })
-
-                        def run_lane(lane_key: str, lane_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                            nonlocal completed
-                            lane_res: list[dict[str, Any]] = []
-                            for it in lane_items:
-                                if cancel_ev.is_set():
-                                    ctx.queue.mark_item(it["id"], "cancelled", "Cancelled")
-                                    break
-                                target = it["path"]
-                                try:
-                                    def lane_cb(patch: dict[str, Any], _t: str = target, _lk: str = lane_key) -> None:
-                                        with progress_lock:
-                                            msg = patch.get("message") or patch.get("phase", "scanning")
-                                            update({
-                                                "phase": patch.get("phase", "scanning"),
-                                                "done": completed,
-                                                "total": total_items,
-                                                "message": f"[{_lk}] {msg}",
-                                            })
-
-                                    res = run_full_scan_pipeline(
-                                        target, ctx.db, ctx.settings,
-                                        cross_drive=cross_drive, probe_media=probe_media,
-                                        progress_cb=lane_cb, cancel_event=cancel_ev,
-                                    )
-                                    if cancel_ev.is_set():
-                                        ctx.queue.mark_item(it["id"], "cancelled", "Cancelled", res.get("files_scanned", 0))
-                                        break
-                                    ctx.queue.mark_item(it["id"], "done", f"{res.get('files_scanned', 0)} files", res.get("files_scanned", 0))
-                                    with progress_lock:
-                                        completed += 1
-                                        update({"done": completed, "total": total_items})
-                                    lane_res.append({"path": target, **res})
-                                except Exception as exc:
-                                    log.exception("[queue] Lane %s error on %s: %s", lane_key, target, exc)
-                                    ctx.queue.mark_item(it["id"], "error", str(exc))
-                                    lane_res.append({"path": target, "error": str(exc)})
-                            return lane_res
-
-                        with ThreadPoolExecutor(max_workers=max(1, len(lanes))) as pool:
-                            futs = [pool.submit(run_lane, k, v) for k, v in lanes.items()]
-                            for f in as_completed(futs):
-                                results.extend(f.result())
-
-                        # Final quick cross-drive hash pass so newly scanned drives cross-match each other
-                        if not cancel_ev.is_set() and cross_drive and completed > 1:
-                            update({"phase": "cross_hash", "message": "Finalizing cross-HDD duplicate hashes..."})
-                            run_duplicate_hashing(ctx.db, ctx.settings, volume_id=None, cross_drive=True, progress_cb=update, cancel_event=cancel_ev)
-                    else:
-                        while not cancel_ev.is_set():
-                            item = ctx.queue.pop_next_pending()
-                            if not item:
-                                break
-                            target = item["path"]
-                            q_snap = ctx.queue.snapshot()
-                            total_hint = completed + 1 + q_snap["pending_count"]
-                            update({
-                                "phase": "queue",
-                                "done": completed,
-                                "total": total_hint,
-                                "message": f"[Queue {completed + 1}/{total_hint}] Scanning {target}...",
-                            })
-                            try:
-                                def sub_progress(patch: dict[str, Any], _t: str = target, _c: int = completed) -> None:
-                                    rem = ctx.queue.snapshot()["pending_count"]
-                                    tot = _c + 1 + rem
-                                    msg = patch.get("message") or f"{patch.get('phase', 'working')} ({_t})"
-                                    update({
-                                        "phase": patch.get("phase", "scanning"),
-                                        "done": _c,
-                                        "total": tot,
-                                        "message": f"[Queue {_c + 1}/{tot}] {msg}",
-                                    })
-
-                                res = run_full_scan_pipeline(
-                                    target, ctx.db, ctx.settings,
-                                    cross_drive=cross_drive, probe_media=probe_media,
-                                    progress_cb=sub_progress, cancel_event=cancel_ev,
-                                )
-                                if cancel_ev.is_set():
-                                    ctx.queue.mark_item(item["id"], "cancelled", "Cancelled", res.get("files_scanned", 0))
-                                    break
-                                ctx.queue.mark_item(
-                                    item["id"], "done",
-                                    f"{res.get('files_scanned', 0)} files",
-                                    res.get("files_scanned", 0),
-                                )
-                                completed += 1
-                                results.append({"path": target, **res})
-                            except Exception as exc:
-                                log.exception("[queue] Error on %s: %s", target, exc)
-                                ctx.queue.mark_item(item["id"], "error", str(exc))
-                                results.append({"path": target, "error": str(exc)})
-
-                    shutdown_info = {"scheduled": False, "message": ""}
-                    if not cancel_ev.is_set() and completed > 0 and ctx.queue.snapshot()["shutdown_after"]:
-                        ctx.db.checkpoint()
-                        ok, msg = schedule_windows_shutdown(delay_seconds=60, dry_run=ctx.dry_run_power)
-                        ctx.queue.set_shutdown_result(ok, msg)
-                        shutdown_info = {"scheduled": ok, "message": msg}
-                        log.info("[power] %s", msg)
-
-                    return {"completed": completed, "results": results, "shutdown": shutdown_info}
-
-                started = ctx.jobs.start("scan_queue", run_scan_queue)
-                payload = {"started": started} if started else {"started": False, "error": "Another job is already running."}
-                self._send_json(payload, status=200 if started else 409)
+                ctx.queue.arm(cross_drive=cross_drive, probe_media=probe_media, parallel_disks=parallel_disks)
+                started = ctx.start_scan_queue()
+                snap = ctx.queue.snapshot()
+                snap["job_running"] = ctx.jobs.snapshot()["running"]
+                self._send_json({"ok": True, "started": started, "queued": True, "queue": snap})
                 return
 
             if path == "/api/jobs/scan":
@@ -1261,21 +1355,33 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 ctx.queue.set_shutdown_result(False, "")
 
                 def run_full_scan(update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
-                    res = run_full_scan_pipeline(
+                    return run_full_scan_pipeline(
                         target, ctx.db, ctx.settings,
                         cross_drive=cross_drive, probe_media=probe_media,
                         progress_cb=update, cancel_event=cancel_ev,
                     )
-                    if not cancel_ev.is_set() and ctx.queue.snapshot()["shutdown_after"]:
-                        ctx.db.checkpoint()
-                        ok, msg = schedule_windows_shutdown(delay_seconds=60, dry_run=ctx.dry_run_power)
-                        ctx.queue.set_shutdown_result(ok, msg)
-                        res["shutdown"] = {"scheduled": ok, "message": msg}
-                    return res
 
                 started = ctx.jobs.start("scan", run_full_scan)
-                payload = {"started": started} if started else {"started": False, "error": "Another job is already running."}
-                self._send_json(payload, status=200 if started else 409)
+                if started:
+                    self._send_json({"ok": True, "started": True, "queued": False, "queue": ctx.queue.snapshot()})
+                    return
+
+                added, _ = ctx.queue.add_paths(
+                    [target],
+                    cross_drive=cross_drive,
+                    probe_media=probe_media,
+                    auto_start=True,
+                )
+                started_q = ctx.start_scan_queue()
+                snap = ctx.queue.snapshot()
+                snap["job_running"] = ctx.jobs.snapshot()["running"]
+                self._send_json({
+                    "ok": True,
+                    "started": started_q,
+                    "queued": True,
+                    "added": added,
+                    "queue": snap,
+                })
                 return
 
             if path in ("/api/files/open", "/api/files/reveal"):
@@ -1426,6 +1532,9 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     meta = labels.get(entry["file_id"], {})
                     entry["filename"] = meta.get("filename") or f"file#{entry['file_id']}"
                     entry["rel_path"] = meta.get("rel_path") or ""
+
+                if "shutdown_after" in data:
+                    ctx.queue.set_shutdown_after(bool(data["shutdown_after"]))
 
                 added, skipped = queue_mgr.add_items(parsed_entries)
                 started = starter_fn()

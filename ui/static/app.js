@@ -22,7 +22,7 @@ function fmtBytes(bytes) {
     v /= 1024;
     i++;
   }
-  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  return `${v.toFixed(i <= 2 ? 0 : 1)} ${units[i]}`;
 }
 
 function esc(str) {
@@ -496,10 +496,10 @@ async function loadTrash() {
     <tr class="${idx >= 10 ? "deferred-row" : ""}">
       <td><input type="checkbox" class="trash-cb" value="${it.id}" ${!it.is_online ? "disabled" : ""}></td>
       <td><span class="badge ${it.trash_score >= 75 ? "danger" : "warn"}">${it.trash_score}</span></td>
-      <td>${fmtBytes(it.size)}</td>
+      <td class="size-cell">${fmtBytes(it.size)}</td>
       <td>${splitPathSpan(it.full_path)}</td>
       <td><div class="reason-list">${it.reasons.map((r) => `<span class="badge">${esc(r)}</span>`).join("")}</div></td>
-      <td><span class="badge ${it.is_online ? "" : "offline"}">${esc(it.volume_label)}</span></td>
+      <td><span class="badge ${it.is_online ? "" : "offline"}" title="${esc(it.volume_label)}">${esc(it.volume_label)}</span></td>
     </tr>
   `).join("") || `<tr><td colspan="6" class="muted">No trash candidates at this threshold.</td></tr>`;
 
@@ -557,9 +557,9 @@ async function loadVideos() {
             <span class="bpp">BPP ${m.bpp || 0}</span>
           </div>
         </td>
-        <td>${fmtBytes(it.size)}</td>
-        <td><span class="badge ok">~${fmtBytes(it.est_saved_bytes)}</span></td>
-        <td><span class="badge ${it.is_online ? "" : "offline"}">${esc(it.volume_label)}</span></td>
+        <td class="size-cell">${fmtBytes(it.size)}</td>
+        <td class="size-cell"><span class="badge ok">~${fmtBytes(it.est_saved_bytes)}</span></td>
+        <td><span class="badge ${it.is_online ? "" : "offline"}" title="${esc(it.volume_label)}">${esc(it.volume_label)}</span></td>
         <td>
           <div class="icon-actions">
             <button type="button" class="icon-btn btn-file-open" data-id="${it.id}" ${!it.is_online ? "disabled" : ""} title="Open video" aria-label="Open video">${ICON_OPEN}</button>
@@ -599,9 +599,9 @@ async function loadImages() {
             <span class="bpp">BPP ${m.bpp || 0}</span>
           </div>
         </td>
-        <td>${fmtBytes(it.size)}</td>
-        <td><span class="badge ok">~${fmtBytes(it.est_saved_bytes)}</span></td>
-        <td><span class="badge ${it.is_online ? "" : "offline"}">${esc(it.volume_label)}</span></td>
+        <td class="size-cell">${fmtBytes(it.size)}</td>
+        <td class="size-cell"><span class="badge ok">~${fmtBytes(it.est_saved_bytes)}</span></td>
+        <td><span class="badge ${it.is_online ? "" : "offline"}" title="${esc(it.volume_label)}">${esc(it.volume_label)}</span></td>
         <td>
           <div class="icon-actions">
             <button type="button" class="icon-btn btn-file-open" data-id="${it.id}" ${!it.is_online ? "disabled" : ""} title="Open image" aria-label="Open image">${ICON_OPEN}</button>

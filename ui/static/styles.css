@@ -464,12 +464,21 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.03); }
 
 .badge {
   display: inline-block;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
   padding: 0.16rem 0.5rem;
   border-radius: 999px;
   font-size: 0.74rem;
   font-weight: 700;
   background: var(--accent-soft);
   color: #9dc0ff;
+}
+.size-cell {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .badge.ok { background: rgba(56, 193, 114, 0.16); color: #7ee2a8; }
 .badge.warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }

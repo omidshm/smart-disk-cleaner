@@ -412,7 +412,7 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
             self.assertTrue((media_dir / "clip.av1_nvenc.mp4").exists())
 
             from unittest.mock import patch
-            with patch("ui.server.os.startfile") as mock_open, patch("ui.server.subprocess.Popen") as mock_popen:
+            with patch("ui.server.os.startfile") as mock_open, patch("ui.server.reveal_in_file_manager") as mock_reveal:
                 for ep in ("/api/files/open", "/api/files/reveal"):
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}{ep}",
@@ -423,10 +423,50 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
                     with urllib.request.urlopen(req, timeout=5) as r:
                         self.assertTrue(json.loads(r.read())["ok"])
                 self.assertTrue(mock_open.called)
-                self.assertTrue(mock_popen.called)
+                mock_reveal.assert_called_once_with(media_dir / "clip.av1_nvenc.mp4")
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_reveal_in_file_manager_selects_file(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from ui.server import _win_shell_reveal, reveal_in_file_manager
+
+        sample_file = self.disk_a / "Media, Set" / "sample clip.mp4"
+        sample_file.parent.mkdir(parents=True, exist_ok=True)
+        sample_file.write_bytes(b"0")
+        norm_sample = os.path.normpath(os.path.abspath(str(sample_file)))
+
+        # Native shell selection succeeds -> no explorer.exe fallback needed
+        with patch("ui.server.os.name", "nt"), patch("ui.server._win_shell_reveal", return_value=True) as mock_shell, patch(
+            "ui.server.subprocess.Popen"
+        ) as mock_popen:
+            reveal_in_file_manager(sample_file)
+            mock_shell.assert_called_once_with(norm_sample)
+            mock_popen.assert_not_called()
+
+        # Native shell selection fails -> fallback to explorer.exe /select,"<path>"
+        with patch("ui.server.os.name", "nt"), patch("ui.server._win_shell_reveal", return_value=False) as mock_shell, patch(
+            "ui.server.subprocess.Popen"
+        ) as mock_popen:
+            reveal_in_file_manager(sample_file)
+            mock_shell.assert_called_once_with(norm_sample)
+            mock_popen.assert_called_once_with(f'explorer.exe /select,"{norm_sample}"')
+
+        # Verify _win_shell_reveal invokes SHOpenFolderAndSelectItems(pidl, 0, None, 0) cleanly
+        mock_ole32 = MagicMock()
+        mock_ole32.CoInitializeEx.return_value = 0
+        mock_shell32 = MagicMock()
+        mock_shell32.ILCreateFromPathW.return_value = 123456
+        mock_shell32.SHOpenFolderAndSelectItems.return_value = 0
+
+        with patch("ctypes.windll", SimpleNamespace(ole32=mock_ole32, shell32=mock_shell32), create=True):
+            self.assertTrue(_win_shell_reveal(norm_sample))
+            mock_shell32.ILCreateFromPathW.assert_called_once_with(norm_sample)
+            mock_shell32.SHOpenFolderAndSelectItems.assert_called_once_with(123456, 0, None, 0)
+            mock_shell32.ILFree.assert_called_once_with(123456)
+            mock_ole32.CoUninitialize.assert_called_once()
 
     def test_scan_queue_and_shutdown_flow(self) -> None:
         from unittest.mock import patch

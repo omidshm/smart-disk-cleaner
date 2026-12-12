@@ -9,6 +9,7 @@ import os
 import shutil
 import string
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -290,6 +291,77 @@ class AppContext:
         self.jobs = JobManager()
         self.queue = ScanQueueManager()
         self.dry_run_power = dry_run_power
+
+
+def _win_shell_reveal(target_str: str) -> bool:
+    """Open parent folder in Windows File Explorer and select target_str via SHOpenFolderAndSelectItems."""
+    import ctypes
+    from ctypes import wintypes
+
+    coinit_apartment = 0x2
+    rpc_e_changed_mode = 0x80010106
+    s_ok = 0
+    s_false = 1
+
+    try:
+        ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return False
+
+    ole32.CoInitializeEx.argtypes = [wintypes.LPVOID, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell32.SHOpenFolderAndSelectItems.argtypes = [
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+    shell32.ILFree.argtypes = [ctypes.c_void_p]
+    shell32.ILFree.restype = None
+
+    co_hr = ole32.CoInitializeEx(None, coinit_apartment)
+    should_uninit = co_hr in (s_ok, s_false)
+    if co_hr < 0 and (co_hr & 0xFFFFFFFF) != rpc_e_changed_mode:
+        return False
+
+    pidl = None
+    try:
+        pidl = shell32.ILCreateFromPathW(target_str)
+        if not pidl:
+            return False
+        hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+        return hr >= 0
+    except OSError:
+        return False
+    finally:
+        if pidl:
+            shell32.ILFree(pidl)
+        if should_uninit:
+            ole32.CoUninitialize()
+
+
+def reveal_in_file_manager(target_path: Path) -> None:
+    """Open the containing folder and select/highlight target_path in the OS file manager."""
+    target_str = os.path.normpath(os.path.abspath(str(target_path)))
+    if os.name == "nt":
+        if target_str.startswith("\\\\?\\") and not target_str.startswith("\\\\?\\UNC\\") and len(target_str) < 260:
+            target_str = target_str[4:]
+        if not _win_shell_reveal(target_str):
+            subprocess.Popen(f'explorer.exe /select,"{target_str}"')
+        return
+
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", target_str])
+        return
+
+    subprocess.Popen(["xdg-open", str(Path(target_str).parent)])
 
 
 def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
@@ -832,11 +904,11 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 if not fp.exists():
                     self._send_json({"error": f"File not found on disk: {fp}"}, status=404)
                     return
-                if os.name == "nt":
-                    if path == "/api/files/open":
+                if path == "/api/files/open":
+                    if os.name == "nt":
                         os.startfile(str(fp))  # type: ignore[attr-defined]
-                    else:
-                        subprocess.Popen(f'explorer.exe /select,"{fp}"')
+                else:
+                    reveal_in_file_manager(fp)
                 self._send_json({"ok": True, "path": str(fp)})
                 return
 

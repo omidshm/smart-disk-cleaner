@@ -130,8 +130,10 @@ flowchart LR
 | `POST` | `/api/power/abort-shutdown` | Run `shutdown /a` on Windows |
 | `POST` | `/api/files/cleanup` | Quarantine, strict-delete, or NTFS-hardlink selected `file_ids` |
 | `POST` | `/api/files/open`, `/api/files/reveal` | Open file in default OS viewer or highlight in File Explorer |
-| `POST` | `/api/videos/encode` | Start 1-by-1 video encoding job (`encoder`, `profile`, `container`) |
-| `POST` | `/api/images/compress` | Start 1-by-1 image compression job (`format`, `profile`) |
+| `POST` | `/api/videos/encode` | Enqueue 1-by-1 video encoding requests (`encoder`, `profile`, `container`) and process sequentially |
+| `GET`/`POST` | `/api/videos/queue`, `/queue/remove`, `/queue/clear` | Inspect, remove pending items from, or clear the video encode queue |
+| `POST` | `/api/images/compress` | Enqueue 1-by-1 image compression requests (`format`, `profile`) and process sequentially |
+| `GET`/`POST` | `/api/images/queue`, `/queue/remove`, `/queue/clear` | Inspect, remove pending items from, or clear the image compress queue |
 | `POST` | `/api/whitelist/add`, `/remove` | Manage `whitelisted_hashes`, `whitelisted_similar_keys`, `whitelisted_paths` |
 | `POST` | `/api/quarantine/restore`, `/flush` | Restore or permanently empty quarantine |
 | `POST` | `/api/history/restore` | Undo/restore logged cleanup, encode, or hardlink actions (`action_ids`, `remove_encoded`, `conflict_mode`) |

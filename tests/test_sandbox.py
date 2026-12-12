@@ -829,6 +829,155 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_multi_request_encode_queue_with_different_settings(self) -> None:
+        media_dir = self.disk_a / "EncodeQueueTest"
+        media_dir.mkdir(exist_ok=True)
+        vid_a = media_dir / "vid_a.avi"
+        vid_b = media_dir / "vid_b.avi"
+        vid_c = media_dir / "vid_c.avi"
+        vid_d = media_dir / "vid_d.avi"
+        img_a = media_dir / "img_a.bmp"
+        img_b = media_dir / "img_b.bmp"
+
+        _make_test_video(vid_a, codec="mjpeg", duration=4, extra=["-q:v", "2"])
+        _make_test_video(vid_b, codec="mjpeg", duration=3, extra=["-q:v", "2"])
+        _make_test_video(vid_c, codec="mjpeg", duration=2, extra=["-q:v", "2"])
+        _make_test_video(vid_d, codec="mjpeg", duration=2, extra=["-q:v", "2"])
+        _make_textured_image(img_a, (1000, 800), "BMP")
+        _make_textured_image(img_b, (1000, 800), "BMP")
+
+        scan_directory(media_dir, self.db, self.settings, volume_override=self.vol_a)
+        analyze_videos_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+        analyze_images_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+
+        vid_by_name = {
+            it["filename"]: it["id"]
+            for it in query_video_candidates(self.db, volume_id=self.vol_a.volume_id)["items"]
+        }
+        img_by_name = {
+            it["filename"]: it["id"]
+            for it in query_image_candidates(self.db, volume_id=self.vol_a.volume_id)["items"]
+        }
+
+        server = start_ui_server(host="127.0.0.1", port=0, db_path=self.db_path, dry_run_power=True)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        def post_json(ep: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{ep}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                return json.loads(resp.read().decode("utf-8"))
+
+        def get_json(ep: str) -> dict:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # Rapidly send multiple encode requests with different settings without hitting 409 error
+            r1 = post_json("/api/videos/encode", {
+                "file_ids": [vid_by_name["vid_a.avi"]],
+                "encoder": "av1_nvenc",
+                "profile": "near_original",
+                "container": "mp4",
+            })
+            self.assertTrue(r1["started"])
+            self.assertTrue(r1["queued"])
+            self.assertEqual(r1["added_count"], 1)
+
+            r2 = post_json("/api/videos/encode", {
+                "file_ids": [vid_by_name["vid_b.avi"]],
+                "encoder": "hevc_nvenc",
+                "profile": "space_saver",
+                "container": "mkv",
+            })
+            self.assertTrue(r2["queued"])
+            self.assertEqual(r2["added_count"], 1)
+
+            r3 = post_json("/api/videos/encode", {
+                "file_ids": [vid_by_name["vid_c.avi"]],
+                "encoder": "libx265",
+                "profile": "near_original",
+                "container": "mp4",
+            })
+            self.assertTrue(r3["queued"])
+            self.assertEqual(r3["added_count"], 1)
+
+            # Duplicate active file_id should be safely skipped rather than double-encoded
+            r_dup = post_json("/api/videos/encode", {
+                "file_ids": [vid_by_name["vid_c.avi"]],
+                "encoder": "libx265",
+                "profile": "near_original",
+                "container": "mp4",
+            })
+            self.assertEqual(r_dup["added_count"], 0)
+            self.assertEqual(r_dup["skipped_count"], 1)
+
+            # Queue vid_d then remove it while still pending
+            r4 = post_json("/api/videos/encode", {
+                "file_ids": [vid_by_name["vid_d.avi"]],
+                "encoder": "av1_nvenc",
+                "profile": "near_original",
+                "container": "mp4",
+            })
+            self.assertEqual(r4["added_count"], 1)
+            vid_d_qid = r4["added"][0]["id"]
+            rm_res = post_json("/api/videos/queue/remove", {"id": vid_d_qid})
+            self.assertTrue(rm_res["removed"])
+
+            # Queue image compressions with different settings while video queue is running
+            ri1 = post_json("/api/images/compress", {
+                "file_ids": [img_by_name["img_a.bmp"]],
+                "format": "webp",
+                "profile": "near_original",
+            })
+            self.assertTrue(ri1["queued"])
+            self.assertEqual(ri1["added_count"], 1)
+
+            ri2 = post_json("/api/images/compress", {
+                "file_ids": [img_by_name["img_b.bmp"]],
+                "format": "avif",
+                "profile": "space_saver",
+            })
+            self.assertTrue(ri2["queued"])
+            self.assertEqual(ri2["added_count"], 1)
+
+            # Wait for chained video + image queues to complete
+            deadline = time.time() + 45.0
+            status = {}
+            while time.time() < deadline:
+                status = get_json("/api/jobs/status")
+                if not status["running"] and status["video_queue_pending"] == 0 and status["image_queue_pending"] == 0:
+                    break
+                time.sleep(0.15)
+
+            self.assertFalse(status["running"])
+            self.assertEqual(status["phase"], "completed")
+
+            # Verify each item was encoded using its own queued settings
+            self.assertTrue((media_dir / "vid_a.av1_nvenc.mp4").exists())
+            self.assertTrue((media_dir / "vid_b.hevc_nvenc.mkv").exists())
+            self.assertTrue((media_dir / "vid_c.libx265.mp4").exists())
+            self.assertTrue(vid_d.exists())
+            self.assertFalse((media_dir / "vid_d.av1_nvenc.mp4").exists())
+
+            self.assertTrue((media_dir / "img_a.webp").exists())
+            self.assertTrue((media_dir / "img_b.avif").exists())
+
+            vq = get_json("/api/videos/queue")
+            self.assertEqual([it["status"] for it in vq["items"]], ["done", "done", "done"])
+            clr = post_json("/api/videos/queue/clear", {})
+            self.assertEqual(clr["queue"]["items"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

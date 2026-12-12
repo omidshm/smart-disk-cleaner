@@ -252,8 +252,18 @@
             </select>
           </label>
           <button type="button" class="btn ghost" id="btn-videos-select-all">Select Page</button>
+          <button type="button" class="btn ghost" id="btn-videos-queue">+ Add to Queue</button>
           <button type="button" class="btn primary" id="btn-videos-encode">Encode Selected 1-by-1</button>
         </div>
+      </div>
+      <div id="vid-queue-box" class="queue-box encode-queue-box" hidden>
+        <div class="queue-head">
+          <strong id="vid-queue-title">Video Encode Queue (0)</strong>
+          <div class="queue-head-actions">
+            <button type="button" class="btn ghost small" id="btn-vid-queue-clear">Clear Finished / Pending</button>
+          </div>
+        </div>
+        <div id="vid-queue-items" class="queue-items"></div>
       </div>
       <div id="vid-progress-box" class="inline-progress" hidden>
         <div class="job-meta">
@@ -312,8 +322,18 @@
             </select>
           </label>
           <button type="button" class="btn ghost" id="btn-images-select-all">Select Page</button>
+          <button type="button" class="btn ghost" id="btn-images-queue">+ Add to Queue</button>
           <button type="button" class="btn primary" id="btn-images-compress">Compress Selected 1-by-1</button>
         </div>
+      </div>
+      <div id="img-queue-box" class="queue-box encode-queue-box" hidden>
+        <div class="queue-head">
+          <strong id="img-queue-title">Image Compress Queue (0)</strong>
+          <div class="queue-head-actions">
+            <button type="button" class="btn ghost small" id="btn-img-queue-clear">Clear Finished / Pending</button>
+          </div>
+        </div>
+        <div id="img-queue-items" class="queue-items"></div>
       </div>
       <div id="img-progress-box" class="inline-progress" hidden>
         <div class="job-meta">

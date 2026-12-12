@@ -193,6 +193,10 @@ body {
   padding: 0 0.2rem;
 }
 .queue-pill button:hover { color: var(--danger); }
+.encode-queue-box { margin-block-end: 0.8rem; }
+.queue-meta { color: var(--muted); font-size: 0.76rem; }
+.row-q-status { margin-block-start: 0.25rem; }
+.row-q-status:empty { display: none; }
 
 .shutdown-banner {
   display: flex;

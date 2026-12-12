@@ -11,6 +11,10 @@ const state = {
   imagesOffset: 0,
   historyOffset: 0,
   pollTimer: null,
+  jobRunning: false,
+  activeJobType: "",
+  videoQueueItems: [],
+  imageQueueItems: [],
 };
 
 const PAGE_SIZE = 40;
@@ -570,9 +574,9 @@ async function loadVideos() {
     const m = it.meta || {};
     return `
       <tr class="${idx >= 8 ? "deferred-row" : ""}">
-        <td><input type="checkbox" class="vid-cb" value="${it.id}" ${!it.is_online ? "disabled" : ""}></td>
+        <td><input type="checkbox" class="vid-cb" value="${it.id}" data-online="${it.is_online ? "1" : "0"}" ${!it.is_online ? "disabled" : ""}></td>
         <td><img class="thumb" src="/api/thumb/${it.id}" loading="lazy" decoding="async" alt=""></td>
-        <td>${splitPathSpan(it.full_path)}</td>
+        <td>${splitPathSpan(it.full_path)}<div class="row-q-status" data-file-id="${it.id}"></div></td>
         <td>
           <div class="meta-stack">
             <span>${esc(m.video_codec || "?")} · ${m.width || 0}×${m.height || 0}</span>
@@ -593,6 +597,7 @@ async function loadVideos() {
   }).join("") || `<tr><td colspan="8" class="muted">No bloated videos waiting. Scan with "Inspect images &amp; videos" enabled.</td></tr>`;
 
   bindFileActionButtons(tbody);
+  syncMediaRowStates(VIDEO_QUEUE_OPTS);
   renderPager("videos-pager", data.total_items, state.videosOffset, PAGE_SIZE, (next) => {
     state.videosOffset = next;
     loadVideos();
@@ -612,9 +617,9 @@ async function loadImages() {
     const m = it.meta || {};
     return `
       <tr class="${idx >= 8 ? "deferred-row" : ""}">
-        <td><input type="checkbox" class="img-cb" value="${it.id}" ${!it.is_online ? "disabled" : ""}></td>
+        <td><input type="checkbox" class="img-cb" value="${it.id}" data-online="${it.is_online ? "1" : "0"}" ${!it.is_online ? "disabled" : ""}></td>
         <td><img class="thumb" src="/api/thumb/${it.id}" loading="lazy" decoding="async" alt=""></td>
-        <td>${splitPathSpan(it.full_path)}</td>
+        <td>${splitPathSpan(it.full_path)}<div class="row-q-status" data-file-id="${it.id}"></div></td>
         <td>
           <div class="meta-stack">
             <span>${esc(m.format || it.ext)} · ${m.width || 0}×${m.height || 0}</span>
@@ -635,10 +640,125 @@ async function loadImages() {
   }).join("") || `<tr><td colspan="8" class="muted">No bloated images waiting.</td></tr>`;
 
   bindFileActionButtons(tbody);
+  syncMediaRowStates(IMAGE_QUEUE_OPTS);
   renderPager("images-pager", data.total_items, state.imagesOffset, PAGE_SIZE, (next) => {
     state.imagesOffset = next;
     loadImages();
   });
+}
+
+const VIDEO_QUEUE_OPTS = {
+  stateKey: "videoQueueItems",
+  boxId: "vid-queue-box",
+  titleId: "vid-queue-title",
+  itemsId: "vid-queue-items",
+  tbodyId: "videos-tbody",
+  cbClass: "vid-cb",
+  label: "Video Encode Queue",
+  queueUrl: "/api/videos/queue",
+  removeUrl: "/api/videos/queue/remove",
+  clearUrl: "/api/videos/queue/clear",
+  formatSettings: (s) => `${s.encoder || ""} · ${s.profile || ""} · .${s.container || ""}`,
+};
+
+const IMAGE_QUEUE_OPTS = {
+  stateKey: "imageQueueItems",
+  boxId: "img-queue-box",
+  titleId: "img-queue-title",
+  itemsId: "img-queue-items",
+  tbodyId: "images-tbody",
+  cbClass: "img-cb",
+  label: "Image Compress Queue",
+  queueUrl: "/api/images/queue",
+  removeUrl: "/api/images/queue/remove",
+  clearUrl: "/api/images/queue/clear",
+  formatSettings: (s) => `${String(s.format || "auto").toUpperCase()} · ${s.profile || ""}`,
+};
+
+function queueBadgeClass(status) {
+  if (status === "done") return "ok";
+  if (status === "running") return "";
+  if (status === "error" || status === "cancelled") return "danger";
+  return "warn";
+}
+
+function syncMediaRowStates(opts) {
+  const byFileId = new Map();
+  for (const it of state[opts.stateKey] || []) {
+    byFileId.set(Number(it.file_id), it);
+  }
+  const tbody = document.getElementById(opts.tbodyId);
+  if (!tbody) return;
+  tbody.querySelectorAll(`.${opts.cbClass}`).forEach((cb) => {
+    const qItem = byFileId.get(Number(cb.value));
+    const isOffline = cb.dataset.online === "0";
+    const isActive = Boolean(qItem && (qItem.status === "pending" || qItem.status === "running"));
+    cb.disabled = isOffline || isActive;
+    if (isActive) cb.checked = false;
+  });
+  tbody.querySelectorAll(".row-q-status").forEach((el) => {
+    const qItem = byFileId.get(Number(el.dataset.fileId));
+    if (!qItem) {
+      el.innerHTML = "";
+      return;
+    }
+    const cls = queueBadgeClass(qItem.status);
+    const cfg = opts.formatSettings(qItem.settings || {});
+    const txt = qItem.status === "pending"
+      ? `Queued: ${cfg}`
+      : (qItem.status === "running"
+        ? `Processing: ${cfg}`
+        : `${qItem.message || qItem.status}${qItem.bytes_saved > 0 ? ` · Saved ${fmtBytes(qItem.bytes_saved)}` : ""}`);
+    el.innerHTML = `<span class="badge ${cls}">${esc(txt)}</span>`;
+  });
+}
+
+function renderMediaQueue(q, opts) {
+  const items = q.items || [];
+  state[opts.stateKey] = items;
+  const box = document.getElementById(opts.boxId);
+  if (!items.length) {
+    box.hidden = true;
+    syncMediaRowStates(opts);
+    return;
+  }
+  box.hidden = false;
+  document.getElementById(opts.titleId).textContent =
+    `${opts.label} (${items.length} item${items.length === 1 ? "" : "s"}, ${q.pending_count || 0} pending)`;
+
+  const listEl = document.getElementById(opts.itemsId);
+  listEl.innerHTML = items.map((it, idx) => {
+    const cls = queueBadgeClass(it.status);
+    const cfg = opts.formatSettings(it.settings || {});
+    const savedTxt = it.bytes_saved > 0 ? ` · -${fmtBytes(it.bytes_saved)}` : "";
+    return `
+      <div class="queue-pill">
+        <span>${idx + 1}. <strong>${esc(it.filename)}</strong></span>
+        <span class="queue-meta">${esc(cfg)}</span>
+        <span class="badge ${cls}" title="${esc(it.message || it.status)}">${esc(it.status)}${savedTxt}</span>
+        ${it.status !== "running" ? `<button type="button" class="btn-q-rm" data-id="${esc(it.id)}" aria-label="Remove ${esc(it.filename)}">&times;</button>` : ""}
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".btn-q-rm").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const res = await api(opts.removeUrl, { method: "POST", body: JSON.stringify({ id: b.dataset.id }) });
+      renderMediaQueue(res.queue, opts);
+    });
+  });
+
+  syncMediaRowStates(opts);
+}
+
+async function loadVideoQueue() {
+  const q = await api(VIDEO_QUEUE_OPTS.queueUrl);
+  renderMediaQueue(q, VIDEO_QUEUE_OPTS);
+}
+
+async function loadImageQueue() {
+  const q = await api(IMAGE_QUEUE_OPTS.queueUrl);
+  renderMediaQueue(q, IMAGE_QUEUE_OPTS);
 }
 
 async function loadQuarantineAndSettings() {
@@ -974,6 +1094,8 @@ function refreshActiveTab() {
 
 async function pollJobStatus() {
   const st = await api("/api/jobs/status");
+  state.jobRunning = Boolean(st.running);
+  state.activeJobType = st.job_type || "";
   const banner = document.getElementById("job-banner");
   const vidBox = document.getElementById("vid-progress-box");
   const imgBox = document.getElementById("img-progress-box");
@@ -1023,6 +1145,12 @@ async function pollJobStatus() {
     if (st.job_type === "scan_queue" || st.job_type === "scan") {
       loadQueue();
     }
+    if (st.job_type === "encode_videos" || st.video_queue_total > 0) {
+      loadVideoQueue();
+    }
+    if (st.job_type === "compress_images" || st.image_queue_total > 0) {
+      loadImageQueue();
+    }
     if (!state.pollTimer) {
       state.pollTimer = setInterval(pollJobStatus, 600);
     }
@@ -1035,7 +1163,7 @@ async function pollJobStatus() {
       banner.hidden = true;
       const savedMsg = st.bytes_saved ? ` (Saved ${fmtBytes(st.bytes_saved)})` : "";
       showToast(st.error ? `Job failed: ${st.error}` : `${st.job_type || "Job"} finished${savedMsg}!`);
-      loadQueue();
+      await Promise.all([loadQueue(), loadVideoQueue(), loadImageQueue()]);
       refreshActiveTab();
       loadOverview();
     } else {
@@ -1225,63 +1353,107 @@ function wireEvents() {
   document.getElementById("btn-similar-clean").addEventListener("click", () => runCleanup(".sim-cb", "quarantine"));
   document.getElementById("btn-trash-clean").addEventListener("click", () => runCleanup(".trash-cb", "quarantine"));
 
-  document.getElementById("btn-videos-encode").addEventListener("click", async () => {
+  async function submitVideoEncode(skipConfirm) {
     try {
-      const ids = Array.from(document.querySelectorAll(".vid-cb")).filter((c) => c.checked).map((c) => Number(c.value));
+      const checkedCbs = Array.from(document.querySelectorAll(".vid-cb")).filter((c) => c.checked);
+      const ids = checkedCbs.map((c) => Number(c.value));
       if (!ids.length) return showToast("Select at least one video.");
       const encoder = document.getElementById("vid-encoder").value;
       const profile = document.getElementById("vid-profile").value;
       const container = document.getElementById("vid-container").value;
-      const ok = await confirmModal(
-        "Start 1-by-1 Video Encoding?",
-        `Encode ${ids.length} video(s) using ${encoder} (${profile}, .${container})? Each file is verified before swapping.`,
-        "Start Encoding"
-      );
-      if (!ok) return;
-      const vidBox = document.getElementById("vid-progress-box");
-      vidBox.hidden = false;
-      document.getElementById("vid-prog-title").textContent = `Starting video encoding (${ids.length} queued)…`;
-      document.getElementById("vid-prog-pct").textContent = "0%";
-      document.getElementById("vid-prog-fill").style.width = "0%";
-      document.getElementById("vid-prog-msg").textContent = "Initializing FFmpeg…";
-      await api("/api/videos/encode", {
+      const hasActiveQueue = (state.videoQueueItems || []).some((i) => i.status === "pending" || i.status === "running");
+      if (!skipConfirm && !state.jobRunning && !hasActiveQueue) {
+        const ok = await confirmModal(
+          "Start 1-by-1 Video Encoding?",
+          `Encode ${ids.length} video(s) using ${encoder} (${profile}, .${container})? Each file is verified before swapping.`,
+          "Start Encoding"
+        );
+        if (!ok) return;
+      }
+      const res = await api("/api/videos/encode", {
         method: "POST",
         body: JSON.stringify({ file_ids: ids, encoder, profile, container }),
       });
+      checkedCbs.forEach((c) => { c.checked = false; });
+      if (res.queue) renderMediaQueue(res.queue, VIDEO_QUEUE_OPTS);
+      if (res.added_count === 0) {
+        showToast("Selected video(s) are already in the encode queue.");
+      } else if (res.started) {
+        const vidBox = document.getElementById("vid-progress-box");
+        vidBox.hidden = false;
+        document.getElementById("vid-prog-title").textContent = `Starting video encoding (${res.added_count} queued)…`;
+        document.getElementById("vid-prog-pct").textContent = "0%";
+        document.getElementById("vid-prog-fill").style.width = "0%";
+        document.getElementById("vid-prog-msg").textContent = `Initializing FFmpeg (${encoder}, ${profile}, .${container})…`;
+        showToast(`Started encoding ${res.added_count} video(s) (${encoder} · ${profile} · .${container}).`);
+      } else {
+        const afterNote = state.jobRunning && state.activeJobType !== "encode_videos"
+          ? " — starts after current job"
+          : "";
+        showToast(`Queued ${res.added_count} video(s) (${encoder} · ${profile} · .${container})${afterNote}.`);
+      }
       await pollJobStatus();
     } catch (err) {
-      document.getElementById("vid-progress-box").hidden = true;
       showToast(`Video encode error: ${err.message}`);
     }
+  }
+
+  document.getElementById("btn-videos-encode").addEventListener("click", () => submitVideoEncode(false));
+  document.getElementById("btn-videos-queue").addEventListener("click", () => submitVideoEncode(true));
+  document.getElementById("btn-vid-queue-clear").addEventListener("click", async () => {
+    const res = await api(VIDEO_QUEUE_OPTS.clearUrl, { method: "POST" });
+    renderMediaQueue(res.queue, VIDEO_QUEUE_OPTS);
   });
 
-  document.getElementById("btn-images-compress").addEventListener("click", async () => {
+  async function submitImageCompress(skipConfirm) {
     try {
-      const ids = Array.from(document.querySelectorAll(".img-cb")).filter((c) => c.checked).map((c) => Number(c.value));
+      const checkedCbs = Array.from(document.querySelectorAll(".img-cb")).filter((c) => c.checked);
+      const ids = checkedCbs.map((c) => Number(c.value));
       if (!ids.length) return showToast("Select at least one image.");
       const format = document.getElementById("img-format").value;
       const profile = document.getElementById("img-profile").value;
-      const ok = await confirmModal(
-        "Start 1-by-1 Image Compression?",
-        `Compress ${ids.length} image(s) to ${format.toUpperCase()} (${profile})? EXIF, timestamps, and SSIM quality are verified before swapping.`,
-        "Start Compressing"
-      );
-      if (!ok) return;
-      const imgBox = document.getElementById("img-progress-box");
-      imgBox.hidden = false;
-      document.getElementById("img-prog-title").textContent = `Starting image compression (${ids.length} queued)…`;
-      document.getElementById("img-prog-pct").textContent = "0%";
-      document.getElementById("img-prog-fill").style.width = "0%";
-      document.getElementById("img-prog-msg").textContent = "Preparing encoder…";
-      await api("/api/images/compress", {
+      const hasActiveQueue = (state.imageQueueItems || []).some((i) => i.status === "pending" || i.status === "running");
+      if (!skipConfirm && !state.jobRunning && !hasActiveQueue) {
+        const ok = await confirmModal(
+          "Start 1-by-1 Image Compression?",
+          `Compress ${ids.length} image(s) to ${format.toUpperCase()} (${profile})? EXIF, timestamps, and SSIM quality are verified before swapping.`,
+          "Start Compressing"
+        );
+        if (!ok) return;
+      }
+      const res = await api("/api/images/compress", {
         method: "POST",
         body: JSON.stringify({ file_ids: ids, format, profile }),
       });
+      checkedCbs.forEach((c) => { c.checked = false; });
+      if (res.queue) renderMediaQueue(res.queue, IMAGE_QUEUE_OPTS);
+      if (res.added_count === 0) {
+        showToast("Selected image(s) are already in the compress queue.");
+      } else if (res.started) {
+        const imgBox = document.getElementById("img-progress-box");
+        imgBox.hidden = false;
+        document.getElementById("img-prog-title").textContent = `Starting image compression (${res.added_count} queued)…`;
+        document.getElementById("img-prog-pct").textContent = "0%";
+        document.getElementById("img-prog-fill").style.width = "0%";
+        document.getElementById("img-prog-msg").textContent = `Preparing encoder (${format.toUpperCase()}, ${profile})…`;
+        showToast(`Started compressing ${res.added_count} image(s) (${format.toUpperCase()} · ${profile}).`);
+      } else {
+        const afterNote = state.jobRunning && state.activeJobType !== "compress_images"
+          ? " — starts after current job"
+          : "";
+        showToast(`Queued ${res.added_count} image(s) (${format.toUpperCase()} · ${profile})${afterNote}.`);
+      }
       await pollJobStatus();
     } catch (err) {
-      document.getElementById("img-progress-box").hidden = true;
       showToast(`Image compress error: ${err.message}`);
     }
+  }
+
+  document.getElementById("btn-images-compress").addEventListener("click", () => submitImageCompress(false));
+  document.getElementById("btn-images-queue").addEventListener("click", () => submitImageCompress(true));
+  document.getElementById("btn-img-queue-clear").addEventListener("click", async () => {
+    const res = await api(IMAGE_QUEUE_OPTS.clearUrl, { method: "POST" });
+    renderMediaQueue(res.queue, IMAGE_QUEUE_OPTS);
   });
 
   document.getElementById("settings-form").addEventListener("submit", async (e) => {
@@ -1361,6 +1533,6 @@ function wireEvents() {
 
 (async function init() {
   wireEvents();
-  await Promise.all([loadDrives(), loadQueue(), loadOverview(), loadQuarantineAndSettings()]);
+  await Promise.all([loadDrives(), loadQueue(), loadVideoQueue(), loadImageQueue(), loadOverview(), loadQuarantineAndSettings()]);
   pollJobStatus();
 })();

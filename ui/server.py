@@ -54,12 +54,14 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class JobManager:
-    """Single active background worker with live progress polling and cancellation."""
+    """Single active background worker with live progress polling, chaining, and cancellation."""
 
-    def __init__(self) -> None:
+    def __init__(self, next_job_provider: Any = None) -> None:
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._active: bool = False
+        self._next_job_provider = next_job_provider
         self.state: dict[str, Any] = {
             "running": False,
             "job_type": "",
@@ -76,48 +78,79 @@ class JobManager:
             "error": "",
         }
 
+    def set_next_job_provider(self, provider: Any) -> None:
+        with self._lock:
+            self._next_job_provider = provider
+
+    def _reset_state_locked(self, job_type: str) -> None:
+        self.state = {
+            "running": True,
+            "job_type": job_type,
+            "phase": "starting",
+            "message": f"Starting {job_type}...",
+            "filename": "",
+            "done": 0,
+            "total": 0,
+            "item_percent": 0.0,
+            "percent": 0.0,
+            "bytes_saved": 0,
+            "started_at": time.time(),
+            "last_result": None,
+            "error": "",
+        }
+
     def start(self, job_type: str, target_fn: Any) -> bool:
         log = get_logger()
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            if self._active or (self._thread and self._thread.is_alive()):
                 log.warning("[job] Rejected '%s': another job '%s' is already running", job_type, self.state.get("job_type"))
                 return False
+            self._active = True
             self._cancel_event.clear()
-            self.state = {
-                "running": True,
-                "job_type": job_type,
-                "phase": "starting",
-                "message": f"Starting {job_type}...",
-                "filename": "",
-                "done": 0,
-                "total": 0,
-                "item_percent": 0.0,
-                "percent": 0.0,
-                "bytes_saved": 0,
-                "started_at": time.time(),
-                "last_result": None,
-                "error": "",
-            }
+            self._reset_state_locked(job_type)
             log.info("[job] Started '%s'", job_type)
 
-            def runner() -> None:
-                try:
-                    res = target_fn(self._update, self._cancel_event)
-                    with self._lock:
-                        self.state["running"] = False
-                        self.state["phase"] = "cancelled" if self._cancel_event.is_set() else "completed"
-                        self.state["percent"] = 100.0 if not self._cancel_event.is_set() else self.state["percent"]
-                        self.state["item_percent"] = 100.0 if not self._cancel_event.is_set() else self.state.get("item_percent", 0.0)
-                        self.state["last_result"] = res
-                        self.state["message"] = "Cancelled" if self._cancel_event.is_set() else "Completed"
-                    log.info("[job] Finished '%s' (%s)", job_type, self.state["phase"])
-                except Exception as exc:
-                    log.exception("[job] Failed '%s': %s", job_type, exc)
-                    with self._lock:
-                        self.state["running"] = False
-                        self.state["phase"] = "error"
-                        self.state["error"] = str(exc)
-                        self.state["message"] = f"Error: {exc}"
+            def runner(initial_type: str = job_type, initial_fn: Any = target_fn) -> None:
+                cur_type = initial_type
+                cur_fn = initial_fn
+                while True:
+                    try:
+                        res = cur_fn(self._update, self._cancel_event)
+                        with self._lock:
+                            was_cancelled = self._cancel_event.is_set()
+                            nxt = self._next_job_provider() if (not was_cancelled and self._next_job_provider) else None
+                            if nxt:
+                                cur_type, cur_fn = nxt
+                                self._reset_state_locked(cur_type)
+                                log.info("[job] Chaining queued job '%s'", cur_type)
+                                continue
+                            self._active = False
+                            self._thread = None
+                            self.state["running"] = False
+                            self.state["phase"] = "cancelled" if was_cancelled else "completed"
+                            self.state["percent"] = 100.0 if not was_cancelled else self.state["percent"]
+                            self.state["item_percent"] = 100.0 if not was_cancelled else self.state.get("item_percent", 0.0)
+                            self.state["last_result"] = res
+                            self.state["message"] = "Cancelled" if was_cancelled else "Completed"
+                        log.info("[job] Finished '%s' (%s)", cur_type, self.state["phase"])
+                        return
+                    except Exception as exc:
+                        log.exception("[job] Failed '%s': %s", cur_type, exc)
+                        with self._lock:
+                            was_cancelled = self._cancel_event.is_set()
+                            nxt = self._next_job_provider() if (not was_cancelled and self._next_job_provider) else None
+                            if nxt:
+                                cur_type, cur_fn = nxt
+                                self._reset_state_locked(cur_type)
+                                log.info("[job] Chaining queued job '%s' after error", cur_type)
+                                continue
+                            self._active = False
+                            self._thread = None
+                            self.state["running"] = False
+                            self.state["phase"] = "error"
+                            self.state["error"] = str(exc)
+                            self.state["message"] = f"Error: {exc}"
+                        return
 
             self._thread = threading.Thread(target=runner, daemon=True)
             self._thread.start()
@@ -293,14 +326,268 @@ class ScanQueueManager:
             }
 
 
+class EncodeQueueManager:
+    """Thread-safe queue of media encode/compress items, each retaining its own settings."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self._lock = threading.Lock()
+        self.items: list[dict[str, Any]] = []
+
+    def add_items(self, entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        added: list[dict[str, Any]] = []
+        skipped = 0
+        with self._lock:
+            has_active = any(it["status"] in ("pending", "running") for it in self.items)
+            if not has_active:
+                self.items = []
+            active_fids = {it["file_id"] for it in self.items if it["status"] in ("pending", "running")}
+            for raw in entries:
+                fid = int(raw["file_id"])
+                if fid in active_fids:
+                    skipped += 1
+                    continue
+                entry = {
+                    "id": uuid.uuid4().hex[:10],
+                    "file_id": fid,
+                    "filename": str(raw.get("filename") or f"file#{fid}"),
+                    "rel_path": str(raw.get("rel_path") or ""),
+                    "settings": dict(raw.get("settings") or {}),
+                    "status": "pending",
+                    "message": "Queued",
+                    "reason": "",
+                    "bytes_saved": 0,
+                }
+                self.items.append(entry)
+                active_fids.add(fid)
+                added.append(dict(entry))
+        return added, skipped
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return sum(1 for it in self.items if it["status"] == "pending")
+
+    def pop_next_pending(self) -> dict[str, Any] | None:
+        with self._lock:
+            for it in self.items:
+                if it["status"] == "pending":
+                    it["status"] = "running"
+                    it["message"] = "Encoding..." if self.kind == "video" else "Compressing..."
+                    return dict(it)
+            return None
+
+    def mark_item(
+        self,
+        item_id: str,
+        status: str,
+        message: str = "",
+        bytes_saved: int = 0,
+        reason: str = "",
+    ) -> None:
+        with self._lock:
+            for it in self.items:
+                if it["id"] == item_id:
+                    it["status"] = status
+                    it["message"] = message
+                    it["bytes_saved"] = int(bytes_saved or 0)
+                    it["reason"] = reason
+                    break
+
+    def remove(self, item_id: str) -> bool:
+        with self._lock:
+            before = len(self.items)
+            self.items = [it for it in self.items if not (it["id"] == item_id and it["status"] != "running")]
+            return len(self.items) < before
+
+    def clear_non_running(self) -> None:
+        with self._lock:
+            self.items = [it for it in self.items if it["status"] == "running"]
+
+    def cancel_pending(self) -> None:
+        with self._lock:
+            for it in self.items:
+                if it["status"] in ("pending", "running"):
+                    it["status"] = "cancelled"
+                    it["message"] = "Cancelled"
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            pending = sum(1 for it in self.items if it["status"] == "pending")
+            running = sum(1 for it in self.items if it["status"] == "running")
+            done = sum(1 for it in self.items if it["status"] in ("done", "skipped", "error", "cancelled"))
+            return {
+                "kind": self.kind,
+                "items": [dict(it) for it in self.items],
+                "pending_count": pending,
+                "running_count": running,
+                "done_count": done,
+                "total_count": len(self.items),
+            }
+
+
 class AppContext:
     def __init__(self, db_path: Path = DEFAULT_DB_PATH, dry_run_power: bool = False) -> None:
         self.db = CatalogDB(db_path)
         self.settings = CleanerSettings.load()
         setup_logging(self.settings.debug_logs)
-        self.jobs = JobManager()
         self.queue = ScanQueueManager()
+        self.video_queue = EncodeQueueManager("video")
+        self.image_queue = EncodeQueueManager("image")
+        self.jobs = JobManager(next_job_provider=self._next_queued_job)
         self.dry_run_power = dry_run_power
+
+    def _next_queued_job(self) -> tuple[str, Any] | None:
+        if self.video_queue.pending_count() > 0:
+            return ("encode_videos", self.run_video_queue)
+        if self.image_queue.pending_count() > 0:
+            return ("compress_images", self.run_image_queue)
+        return None
+
+    def lookup_file_labels(self, file_ids: list[int]) -> dict[int, dict[str, str]]:
+        if not file_ids:
+            return {}
+        placeholders = ",".join("?" for _ in file_ids)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, filename, rel_path FROM files WHERE id IN ({placeholders})",
+                tuple(file_ids),
+            ).fetchall()
+        return {int(r["id"]): {"filename": r["filename"], "rel_path": r["rel_path"]} for r in rows}
+
+    def run_video_queue(self, update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        log = get_logger()
+        results: list[dict[str, Any]] = []
+        total_saved = 0
+        run_done = 0
+        while not cancel_ev.is_set():
+            item = self.video_queue.pop_next_pending()
+            if not item:
+                break
+            rem = self.video_queue.pending_count()
+            total_count = run_done + 1 + rem
+            s = item["settings"]
+            cfg_tag = f"{s.get('encoder')} · {s.get('profile')} · .{s.get('container')}"
+            update({
+                "phase": "encoding_video",
+                "done": run_done,
+                "total": total_count,
+                "item_percent": 0.0,
+                "filename": item["filename"],
+                "message": f"Encoding video {run_done + 1}/{total_count}: {item['filename']} ({cfg_tag})...",
+            })
+
+            def item_progress(patch: dict[str, Any], _done: int = run_done) -> None:
+                rem_now = self.video_queue.pending_count()
+                merged = dict(patch)
+                merged["done"] = _done
+                merged["total"] = _done + 1 + rem_now
+                update(merged)
+
+            res = encode_single_video(
+                item["file_id"],
+                self.db,
+                self.settings,
+                encoder_override=s.get("encoder"),
+                profile_override=s.get("profile"),
+                container_override=s.get("container"),
+                progress_cb=item_progress,
+                cancel_event=cancel_ev,
+            )
+            saved = int(res.get("bytes_saved") or 0)
+            total_saved += saved
+            status_txt = str(res.get("status", "done"))
+            reason_txt = str(res.get("reason", ""))
+            q_status = (
+                "done"
+                if status_txt == "encoded"
+                else ("cancelled" if status_txt == "cancelled" else ("error" if status_txt == "error" else "skipped"))
+            )
+            msg = status_txt + (f" ({reason_txt})" if reason_txt else "")
+            self.video_queue.mark_item(item["id"], q_status, msg, bytes_saved=saved, reason=reason_txt)
+            log.info(
+                "[video-queue] %d/%d id=%d (%s) -> %s %s",
+                run_done + 1, run_done + 1 + self.video_queue.pending_count(),
+                item["file_id"], cfg_tag, status_txt, reason_txt,
+            )
+            if status_txt == "cancelled" or cancel_ev.is_set():
+                break
+            run_done += 1
+            rem_after = self.video_queue.pending_count()
+            update({
+                "done": run_done,
+                "total": run_done + rem_after,
+                "item_percent": 0.0,
+                "bytes_saved": total_saved,
+                "message": f"Video {run_done}/{run_done + rem_after}: {msg}",
+            })
+            results.append(res)
+        return {"count": len(results), "bytes_saved": total_saved, "results": results}
+
+    def run_image_queue(self, update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        log = get_logger()
+        results: list[dict[str, Any]] = []
+        total_saved = 0
+        run_done = 0
+        while not cancel_ev.is_set():
+            item = self.image_queue.pop_next_pending()
+            if not item:
+                break
+            rem = self.image_queue.pending_count()
+            total_count = run_done + 1 + rem
+            s = item["settings"]
+            cfg_tag = f"{s.get('format')} · {s.get('profile')}"
+            update({
+                "phase": "compressing_image",
+                "done": run_done,
+                "total": total_count,
+                "item_percent": 0.0,
+                "filename": item["filename"],
+                "message": f"Compressing image {run_done + 1}/{total_count}: {item['filename']} ({cfg_tag})...",
+            })
+            res = compress_single_image(
+                item["file_id"],
+                self.db,
+                self.settings,
+                format_override=s.get("format"),
+                profile_override=s.get("profile"),
+            )
+            saved = int(res.get("bytes_saved") or 0)
+            total_saved += saved
+            status_txt = str(res.get("status", "done"))
+            reason_txt = str(res.get("reason", ""))
+            q_status = (
+                "done"
+                if status_txt == "encoded"
+                else ("cancelled" if status_txt == "cancelled" else ("error" if status_txt == "error" else "skipped"))
+            )
+            msg = status_txt + (f" ({reason_txt})" if reason_txt else "")
+            self.image_queue.mark_item(item["id"], q_status, msg, bytes_saved=saved, reason=reason_txt)
+            log.info(
+                "[image-queue] %d/%d id=%d (%s) -> %s %s",
+                run_done + 1, run_done + 1 + self.image_queue.pending_count(),
+                item["file_id"], cfg_tag, status_txt, reason_txt,
+            )
+            run_done += 1
+            rem_after = self.image_queue.pending_count()
+            update({
+                "done": run_done,
+                "total": run_done + rem_after,
+                "item_percent": 0.0,
+                "bytes_saved": total_saved,
+                "message": f"Image {run_done}/{run_done + rem_after}: {msg}",
+            })
+            results.append(res)
+        return {"count": len(results), "bytes_saved": total_saved, "results": results}
+
+    def start_video_queue(self) -> bool:
+        if self.video_queue.pending_count() == 0:
+            return False
+        return self.jobs.start("encode_videos", self.run_video_queue)
+
+    def start_image_queue(self) -> bool:
+        if self.image_queue.pending_count() == 0:
+            return False
+        return self.jobs.start("compress_images", self.run_image_queue)
 
 
 def _win_shell_reveal(target_str: str) -> bool:
@@ -479,16 +766,38 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if path == "/api/jobs/status":
                 snap = ctx.jobs.snapshot()
                 q_snap = ctx.queue.snapshot()
+                vq_snap = ctx.video_queue.snapshot()
+                iq_snap = ctx.image_queue.snapshot()
                 snap["shutdown_after"] = q_snap["shutdown_after"]
                 snap["shutdown_scheduled"] = q_snap["shutdown_scheduled"]
                 snap["shutdown_message"] = q_snap["shutdown_message"]
                 snap["queue_pending"] = q_snap["pending_count"]
+                snap["video_queue_pending"] = vq_snap["pending_count"]
+                snap["video_queue_total"] = vq_snap["total_count"]
+                snap["image_queue_pending"] = iq_snap["pending_count"]
+                snap["image_queue_total"] = iq_snap["total_count"]
                 self._send_json(snap)
                 return
 
             if path == "/api/queue":
                 snap = ctx.queue.snapshot()
                 snap["job_running"] = ctx.jobs.snapshot()["running"]
+                self._send_json(snap)
+                return
+
+            if path == "/api/videos/queue":
+                job_snap = ctx.jobs.snapshot()
+                snap = ctx.video_queue.snapshot()
+                snap["job_running"] = job_snap["running"]
+                snap["active_job_type"] = job_snap["job_type"]
+                self._send_json(snap)
+                return
+
+            if path == "/api/images/queue":
+                job_snap = ctx.jobs.snapshot()
+                snap = ctx.image_queue.snapshot()
+                snap["job_running"] = job_snap["running"]
+                snap["active_job_type"] = job_snap["job_type"]
                 self._send_json(snap)
                 return
 
@@ -759,6 +1068,8 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
             if path == "/api/jobs/cancel":
                 ctx.jobs.cancel()
                 ctx.queue.cancel_pending()
+                ctx.video_queue.cancel_pending()
+                ctx.image_queue.cancel_pending()
                 self._send_json({"ok": True})
                 return
 
@@ -1079,100 +1390,98 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"processed": processed, "freed_bytes": freed, "errors": errors})
                 return
 
-            if path == "/api/videos/encode":
-                ids = [int(i) for i in data.get("file_ids", [])]
-                encoder = data.get("encoder") or None
-                profile = data.get("profile") or None
-                container = data.get("container") or None
-                if not ids:
-                    self._send_json({"error": "No video IDs selected"}, status=400)
+            def _media_queue_snap(queue_mgr: EncodeQueueManager) -> dict[str, Any]:
+                snap = queue_mgr.snapshot()
+                job_snap = ctx.jobs.snapshot()
+                snap["job_running"] = job_snap["running"]
+                snap["active_job_type"] = job_snap["job_type"]
+                return snap
+
+            def enqueue_media_requests(
+                queue_mgr: EncodeQueueManager,
+                starter_fn: Any,
+                empty_err: str,
+                settings_builder: Any,
+            ) -> None:
+                batches = data.get("requests") if isinstance(data.get("requests"), list) else [data]
+                parsed_entries: list[dict[str, Any]] = []
+                all_ids: list[int] = []
+                for b in batches:
+                    if not isinstance(b, dict):
+                        continue
+                    b_ids = [int(i) for i in (b.get("file_ids") or []) if int(i) > 0]
+                    if not b_ids:
+                        continue
+                    b_settings = settings_builder(b)
+                    for fid in b_ids:
+                        all_ids.append(fid)
+                        parsed_entries.append({"file_id": fid, "settings": b_settings})
+
+                if not parsed_entries:
+                    self._send_json({"error": empty_err}, status=400)
                     return
 
-                def run_video_batch(update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
-                    log = get_logger()
-                    results = []
-                    total_saved = 0
-                    total_count = len(ids)
-                    for idx, fid in enumerate(ids):
-                        if cancel_ev.is_set():
-                            break
-                        update({
-                            "phase": "encoding_video",
-                            "done": idx,
-                            "total": total_count,
-                            "item_percent": 0.0,
-                            "message": f"Encoding video {idx + 1}/{total_count}...",
-                        })
-                        res = encode_single_video(
-                            fid, ctx.db, ctx.settings,
-                            encoder_override=encoder,
-                            profile_override=profile,
-                            container_override=container,
-                            progress_cb=update,
-                            cancel_event=cancel_ev,
-                        )
-                        total_saved += int(res.get("bytes_saved") or 0)
-                        status_txt = res.get("status", "done")
-                        reason_txt = res.get("reason", "")
-                        log.info("[video-batch] %d/%d id=%d -> %s %s", idx + 1, total_count, fid, status_txt, reason_txt)
-                        update({
-                            "done": idx + 1,
-                            "item_percent": 0.0,
-                            "bytes_saved": total_saved,
-                            "message": f"Video {idx + 1}/{total_count}: {status_txt}" + (f" ({reason_txt})" if reason_txt else ""),
-                        })
-                        results.append(res)
-                    return {"count": len(results), "bytes_saved": total_saved, "results": results}
+                labels = ctx.lookup_file_labels(all_ids)
+                for entry in parsed_entries:
+                    meta = labels.get(entry["file_id"], {})
+                    entry["filename"] = meta.get("filename") or f"file#{entry['file_id']}"
+                    entry["rel_path"] = meta.get("rel_path") or ""
 
-                started = ctx.jobs.start("encode_videos", run_video_batch)
-                payload = {"started": started} if started else {"started": False, "error": "Another job is already running."}
-                self._send_json(payload, status=200 if started else 409)
+                added, skipped = queue_mgr.add_items(parsed_entries)
+                started = starter_fn()
+                self._send_json({
+                    "ok": True,
+                    "started": started,
+                    "queued": True,
+                    "added": added,
+                    "added_count": len(added),
+                    "skipped_count": skipped,
+                    "queue": _media_queue_snap(queue_mgr),
+                })
+
+            if path == "/api/videos/encode":
+                enqueue_media_requests(
+                    ctx.video_queue,
+                    ctx.start_video_queue,
+                    "No video IDs selected",
+                    lambda b: {
+                        "encoder": str(b.get("encoder") or ctx.settings.video_encoder),
+                        "profile": str(b.get("profile") or ctx.settings.video_profile),
+                        "container": str(b.get("container") or ctx.settings.video_container).lower().lstrip("."),
+                    },
+                )
+                return
+
+            if path == "/api/videos/queue/remove":
+                removed = ctx.video_queue.remove(str(data.get("id") or ""))
+                self._send_json({"removed": removed, "queue": _media_queue_snap(ctx.video_queue)})
+                return
+
+            if path == "/api/videos/queue/clear":
+                ctx.video_queue.clear_non_running()
+                self._send_json({"queue": _media_queue_snap(ctx.video_queue)})
                 return
 
             if path == "/api/images/compress":
-                ids = [int(i) for i in data.get("file_ids", [])]
-                fmt = data.get("format") or None
-                profile = data.get("profile") or None
-                if not ids:
-                    self._send_json({"error": "No image IDs selected"}, status=400)
-                    return
+                enqueue_media_requests(
+                    ctx.image_queue,
+                    ctx.start_image_queue,
+                    "No image IDs selected",
+                    lambda b: {
+                        "format": str(b.get("format") or "auto"),
+                        "profile": str(b.get("profile") or ctx.settings.image_profile),
+                    },
+                )
+                return
 
-                def run_image_batch(update: Any, cancel_ev: threading.Event) -> dict[str, Any]:
-                    log = get_logger()
-                    results = []
-                    total_saved = 0
-                    total_count = len(ids)
-                    for idx, fid in enumerate(ids):
-                        if cancel_ev.is_set():
-                            break
-                        update({
-                            "phase": "compressing_image",
-                            "done": idx,
-                            "total": total_count,
-                            "item_percent": 0.0,
-                            "message": f"Compressing image {idx + 1}/{total_count}...",
-                        })
-                        res = compress_single_image(
-                            fid, ctx.db, ctx.settings,
-                            format_override=fmt,
-                            profile_override=profile,
-                        )
-                        total_saved += int(res.get("bytes_saved") or 0)
-                        status_txt = res.get("status", "done")
-                        reason_txt = res.get("reason", "")
-                        log.info("[image-batch] %d/%d id=%d -> %s %s", idx + 1, total_count, fid, status_txt, reason_txt)
-                        update({
-                            "done": idx + 1,
-                            "item_percent": 0.0,
-                            "bytes_saved": total_saved,
-                            "message": f"Image {idx + 1}/{total_count}: {status_txt}" + (f" ({reason_txt})" if reason_txt else ""),
-                        })
-                        results.append(res)
-                    return {"count": len(results), "bytes_saved": total_saved, "results": results}
+            if path == "/api/images/queue/remove":
+                removed = ctx.image_queue.remove(str(data.get("id") or ""))
+                self._send_json({"removed": removed, "queue": _media_queue_snap(ctx.image_queue)})
+                return
 
-                started = ctx.jobs.start("compress_images", run_image_batch)
-                payload = {"started": started} if started else {"started": False, "error": "Another job is already running."}
-                self._send_json(payload, status=200 if started else 409)
+            if path == "/api/images/queue/clear":
+                ctx.image_queue.clear_non_running()
+                self._send_json({"queue": _media_queue_snap(ctx.image_queue)})
                 return
 
             if path == "/api/quarantine/restore":

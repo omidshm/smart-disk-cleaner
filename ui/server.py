@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import mimetypes
@@ -33,7 +35,15 @@ from core.image_analyzer import query_image_candidates
 from core.image_encoder import compress_single_image
 from core.logger import get_logger, setup_logging
 from core.power import abort_windows_shutdown, run_full_scan_pipeline, schedule_windows_shutdown
-from core.safety import dispose_original, get_quarantine_usage_bytes, purge_oldest_quarantine, replace_with_hardlink
+from core.safety import (
+    classify_action_state,
+    dispose_original,
+    get_quarantine_usage_bytes,
+    purge_oldest_quarantine,
+    replace_with_hardlink,
+    restore_action,
+    restore_quarantine_item,
+)
 from core.similarity import find_similar_version_groups
 from core.thumbs import get_or_create_thumb
 from core.trash_ranker import query_trash_candidates
@@ -508,16 +518,23 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         params,
                     ).fetchall()
                     saved_row = conn.execute(
-                        "SELECT COALESCE(SUM(bytes_saved), 0) AS saved FROM actions_log"
+                        "SELECT COALESCE(SUM(bytes_saved), 0) AS saved FROM actions_log WHERE status != 'restored'"
                     ).fetchone()
                     recent_actions = conn.execute(
-                        "SELECT * FROM actions_log ORDER BY created_at DESC LIMIT 15"
+                        "SELECT * FROM actions_log ORDER BY created_at DESC, id DESC LIMIT 15"
                     ).fetchall()
 
+                vol_map = {v["volume_id"]: v for v in volumes}
                 quarantine_bytes = 0
                 for v in volumes:
                     if v["is_online"] and v["root_path"]:
                         quarantine_bytes += get_quarantine_usage_bytes(Path(v["root_path"]) / QUARANTINE_DIR_NAME)
+
+                enriched_recent = []
+                for r in recent_actions:
+                    item = dict(r)
+                    item.update(classify_action_state(item, vol_map))
+                    enriched_recent.append(item)
 
                 self._send_json({
                     "volumes": volumes,
@@ -525,7 +542,7 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                     "top_folders": [dict(r) for r in top_folders],
                     "total_saved_bytes": int(saved_row["saved"]) if saved_row else 0,
                     "quarantine_bytes": quarantine_bytes,
-                    "recent_actions": [dict(r) for r in recent_actions],
+                    "recent_actions": enriched_recent,
                 })
                 return
 
@@ -613,6 +630,66 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                                 pass
                 q_items.sort(key=lambda x: x["mtime"], reverse=True)
                 self._send_json({"items": q_items[:200], "total_items": len(q_items), "total_bytes": sum(i["size"] for i in q_items)})
+                return
+
+            if path == "/api/history":
+                vol_id = q_str("volume_id") or None
+                res = ctx.db.query_actions(
+                    volume_id=vol_id,
+                    action_filter=q_str("action_type", ""),
+                    status_filter=q_str("status", ""),
+                    search=q_str("q", ""),
+                    limit=q_int("limit", 40),
+                    offset=q_int("offset", 0),
+                )
+                vol_map = {v["volume_id"]: v for v in ctx.db.list_volumes()}
+                for it in res["items"]:
+                    it.update(classify_action_state(it, vol_map))
+                self._send_json(res)
+                return
+
+            if path == "/api/history/export":
+                vol_id = q_str("volume_id") or None
+                fmt = q_str("format", "csv").lower()
+                res = ctx.db.query_actions(
+                    volume_id=vol_id,
+                    action_filter=q_str("action_type", ""),
+                    status_filter=q_str("status", ""),
+                    search=q_str("q", ""),
+                    limit=100_000,
+                    offset=0,
+                )
+                if fmt == "json":
+                    body = json.dumps(res["items"], indent=2).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="smart_cleaner_history.json"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow([
+                    "id", "created_at_iso", "action_type", "status", "volume_id",
+                    "volume_label", "source_path", "dest_path",
+                    "bytes_before", "bytes_after", "bytes_saved", "restored_at", "purged_at", "details",
+                ])
+                for it in res["items"]:
+                    iso = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(it["created_at"])) if it["created_at"] else ""
+                    writer.writerow([
+                        it["id"], iso, it["action_type"], it["status"], it["volume_id"],
+                        it.get("volume_label") or "", it["source_path"], it["dest_path"],
+                        it["bytes_before"], it["bytes_after"], it["bytes_saved"],
+                        it.get("restored_at") or "", it.get("purged_at") or "", it["details"],
+                    ])
+                body = buf.getvalue().encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="smart_cleaner_history.csv"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -920,45 +997,84 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                 processed = 0
                 errors: list[str] = []
 
+                vol_map = {v["volume_id"]: v for v in ctx.db.list_volumes()}
                 with ctx.db.connect() as conn:
-                    vol_map = {v["volume_id"]: v for v in ctx.db.list_volumes()}
+                    file_rows = {}
                     for fid in ids:
-                        row = conn.execute("SELECT * FROM files WHERE id = ?", (fid,)).fetchone()
-                        if not row:
-                            continue
-                        v = vol_map.get(row["volume_id"])
-                        if not v or not v["is_online"]:
-                            errors.append(f"Offline drive for {row['filename']}")
-                            continue
-                        fp = Path(v["root_path"]) / row["rel_path"]
-                        if not fp.exists():
-                            ctx.db.delete_file_record(fid)
-                            continue
-                        try:
-                            sz = fp.stat().st_size
-                            if mode == "hardlink" and str(fid) in keeper_map:
-                                k_row = conn.execute("SELECT * FROM files WHERE id = ?", (keeper_map[str(fid)],)).fetchone()
-                                if k_row and k_row["volume_id"] == row["volume_id"]:
-                                    k_path = Path(v["root_path"]) / k_row["rel_path"]
-                                    replace_with_hardlink(fp, k_path, row["volume_id"], ctx.db)
-                                    ctx.db.delete_file_record(fid)
-                                    freed += sz
-                                    processed += 1
-                                    continue
-                            if mode == "delete":
-                                prev_mode = ctx.settings.safety_mode
-                                ctx.settings.safety_mode = "strict"
-                                try:
-                                    dispose_original(fp, row["volume_id"], row["rel_path"], ctx.settings, ctx.db, action_type="cleanup_delete")
-                                finally:
-                                    ctx.settings.safety_mode = prev_mode
-                            else:
-                                dispose_original(fp, row["volume_id"], row["rel_path"], ctx.settings, ctx.db, action_type="cleanup_quarantine")
-                            ctx.db.delete_file_record(fid)
-                            freed += sz
-                            processed += 1
-                        except Exception as exc:
-                            errors.append(f"{row['filename']}: {exc}")
+                        r = conn.execute("SELECT * FROM files WHERE id = ?", (fid,)).fetchone()
+                        if r:
+                            file_rows[fid] = dict(r)
+                    keeper_rows = {}
+                    for kid in set(keeper_map.values()):
+                        kr = conn.execute("SELECT * FROM files WHERE id = ?", (kid,)).fetchone()
+                        if kr:
+                            keeper_rows[kid] = dict(kr)
+
+                for fid in ids:
+                    row = file_rows.get(fid)
+                    if not row:
+                        continue
+                    v = vol_map.get(row["volume_id"])
+                    if not v or not v["is_online"]:
+                        errors.append(f"Offline drive for {row['filename']}")
+                        continue
+                    fp = Path(v["root_path"]) / row["rel_path"]
+                    if not fp.exists():
+                        ctx.db.delete_file_record(fid)
+                        continue
+                    try:
+                        sz = fp.stat().st_size
+                        base_details = {
+                            "file_id": fid,
+                            "rel_path": row["rel_path"],
+                            "category": row["category"],
+                            "partial_hash": row["partial_hash"],
+                            "full_hash": row["full_hash"],
+                            "orig_media_meta": row["media_meta"] or "{}",
+                            "trash_score": row["trash_score"],
+                        }
+                        if mode == "hardlink" and str(fid) in keeper_map:
+                            k_row = keeper_rows.get(keeper_map[str(fid)])
+                            if k_row and k_row["volume_id"] == row["volume_id"]:
+                                k_path = Path(v["root_path"]) / k_row["rel_path"]
+                                hl_details = dict(base_details)
+                                hl_details["keeper_file_id"] = k_row["id"]
+                                hl_details["keeper_rel_path"] = k_row["rel_path"]
+                                replace_with_hardlink(fp, k_path, row["volume_id"], ctx.db, extra_details=hl_details)
+                                ctx.db.delete_file_record(fid)
+                                freed += sz
+                                processed += 1
+                                continue
+                        if mode == "delete":
+                            prev_mode = ctx.settings.safety_mode
+                            ctx.settings.safety_mode = "strict"
+                            try:
+                                dispose_original(
+                                    fp,
+                                    row["volume_id"],
+                                    row["rel_path"],
+                                    ctx.settings,
+                                    ctx.db,
+                                    action_type="cleanup_delete",
+                                    extra_details=base_details,
+                                )
+                            finally:
+                                ctx.settings.safety_mode = prev_mode
+                        else:
+                            dispose_original(
+                                fp,
+                                row["volume_id"],
+                                row["rel_path"],
+                                ctx.settings,
+                                ctx.db,
+                                action_type="cleanup_quarantine",
+                                extra_details=base_details,
+                            )
+                        ctx.db.delete_file_record(fid)
+                        freed += sz
+                        processed += 1
+                    except Exception as exc:
+                        errors.append(f"{row['filename']}: {exc}")
 
                 self._send_json({"processed": processed, "freed_bytes": freed, "errors": errors})
                 return
@@ -1061,15 +1177,18 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/quarantine/restore":
                 items = data.get("items", [])
+                conflict_mode = str(data.get("conflict_mode") or "error")
                 restored = 0
+                errors: list[str] = []
                 for it in items:
                     qp = Path(it.get("q_path", ""))
                     rp = Path(it.get("restore_target", ""))
-                    if qp.exists() and str(QUARANTINE_DIR_NAME) in str(qp):
-                        rp.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(qp), str(rp))
+                    res = restore_quarantine_item(qp, rp, ctx.db, ctx.settings, conflict_mode=conflict_mode)
+                    if res.get("ok"):
                         restored += 1
-                self._send_json({"restored": restored})
+                    elif res.get("error"):
+                        errors.append(str(res["error"]))
+                self._send_json({"restored": restored, "errors": errors})
                 return
 
             if path == "/api/quarantine/flush":
@@ -1079,8 +1198,40 @@ def make_handler(ctx: AppContext) -> type[BaseHTTPRequestHandler]:
                         q_root = Path(v["root_path"]) / QUARANTINE_DIR_NAME
                         if q_root.exists():
                             usage = get_quarantine_usage_bytes(q_root)
-                            freed += purge_oldest_quarantine(q_root, usage + 1)
+                            freed += purge_oldest_quarantine(
+                                q_root,
+                                usage + 1,
+                                db=ctx.db,
+                                volume_id=v["volume_id"],
+                                action_type="quarantine_flush",
+                            )
                 self._send_json({"freed_bytes": freed})
+                return
+
+            if path == "/api/history/restore":
+                raw_ids = data.get("action_ids")
+                if raw_ids is None and data.get("action_id") is not None:
+                    raw_ids = [data.get("action_id")]
+                action_ids = [int(i) for i in (raw_ids or [])]
+                remove_encoded = bool(data.get("remove_encoded", True))
+                conflict_mode = str(data.get("conflict_mode") or "error")
+                results: list[dict[str, Any]] = []
+                errors: list[str] = []
+                restored = 0
+                for aid in action_ids:
+                    res = restore_action(
+                        aid,
+                        ctx.db,
+                        ctx.settings,
+                        remove_encoded=remove_encoded,
+                        conflict_mode=conflict_mode,
+                    )
+                    results.append(res)
+                    if res.get("ok"):
+                        restored += 1
+                    else:
+                        errors.append(str(res.get("error") or f"Action {aid} failed"))
+                self._send_json({"restored": restored, "results": results, "errors": errors})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)

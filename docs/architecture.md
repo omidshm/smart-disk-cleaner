@@ -58,8 +58,10 @@ erDiagram
         integer bytes_before
         integer bytes_after
         integer bytes_saved
-        text status
+        text status "done|restored|purged"
         text details "JSON"
+        real restored_at
+        real purged_at
     }
 ```
 
@@ -117,6 +119,8 @@ flowchart LR
 | `GET` | `/api/videos` / `/api/images` | Paginated media bloat candidates (`status`, `limit`, `offset`) |
 | `GET` | `/api/thumb/<file_id>` | Lazy SSD-cached WebP thumbnail (`data/thumbs/`) |
 | `GET` | `/api/quarantine` | Lists files currently in online `_SMART_CLEANER_QUARANTINE` folders |
+| `GET` | `/api/history` | Paginated persistent change history (`action_type`, `status`, `q`, `volume_id`, `limit`, `offset`) |
+| `GET` | `/api/history/export` | Export filtered change history as CSV or JSON (`format=csv\|json`) |
 | `GET`/`POST` | `/api/settings` | Read/save `CleanerSettings` (`data/settings.json`) |
 | `GET` | `/api/jobs/status` | Active background job progress, `item_percent`, `bytes_saved`, shutdown state |
 | `POST` | `/api/jobs/scan` | Run full scan pipeline on one target path |
@@ -130,6 +134,7 @@ flowchart LR
 | `POST` | `/api/images/compress` | Start 1-by-1 image compression job (`format`, `profile`) |
 | `POST` | `/api/whitelist/add`, `/remove` | Manage `whitelisted_hashes`, `whitelisted_similar_keys`, `whitelisted_paths` |
 | `POST` | `/api/quarantine/restore`, `/flush` | Restore or permanently empty quarantine |
+| `POST` | `/api/history/restore` | Undo/restore logged cleanup, encode, or hardlink actions (`action_ids`, `remove_encoded`, `conflict_mode`) |
 
 ---
 

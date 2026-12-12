@@ -9,10 +9,20 @@ const state = {
   trashOffset: 0,
   videosOffset: 0,
   imagesOffset: 0,
+  historyOffset: 0,
   pollTimer: null,
 };
 
 const PAGE_SIZE = 40;
+
+function fmtDateTime(epochSec) {
+  if (!epochSec) return "—";
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" }).format(new Date(Number(epochSec) * 1000));
+  } catch {
+    return new Date(Number(epochSec) * 1000).toLocaleString();
+  }
+}
 
 function fmtBytes(bytes) {
   let v = Number(bytes || 0);
@@ -308,12 +318,22 @@ async function loadOverview() {
     </div>
   `).join("") || `<p class="muted">No folder stats yet.</p>`;
 
-  document.getElementById("actions-list").innerHTML = data.recent_actions.map((a) => `
-    <div class="list-item">
-      ${splitPathSpan(a.source_path)}
-      <span class="badge ok">${esc(a.action_type)} · ${fmtBytes(a.bytes_saved || a.bytes_before)}</span>
-    </div>
-  `).join("") || `<p class="muted">No cleanup or encode actions run yet.</p>`;
+  document.getElementById("actions-list").innerHTML = data.recent_actions.map((a) => {
+    const stateCls = a.status === "restored" ? "ok" : (a.status === "purged" ? "warn" : (a.can_restore ? "" : "offline"));
+    const metaLabel = a.status === "restored" ? "restored" : (a.status === "purged" ? "purged" : (a.can_restore ? "restorable" : a.status));
+    return `
+      <div class="list-item">
+        <div style="min-inline-size:0;flex:1">
+          ${splitPathSpan(a.source_path)}
+          <div class="muted" style="font-size:0.75rem">${esc(fmtDateTime(a.created_at))} · ${esc(a.action_type)}</div>
+        </div>
+        <div style="display:flex;gap:0.35rem;align-items:center;flex-shrink:0">
+          <span class="badge ${stateCls}">${esc(metaLabel)}</span>
+          <span class="badge ok">${fmtBytes(a.bytes_saved || a.bytes_before)}</span>
+        </div>
+      </div>
+    `;
+  }).join("") || `<p class="muted">No cleanup or encode actions run yet.</p>`;
 }
 
 function updatePageCounts() {
@@ -324,6 +344,8 @@ function updatePageCounts() {
   if (sBtn) sBtn.textContent = `Clean Page Selected (${countChecked(".sim-cb")})`;
   const tBtn = document.getElementById("btn-trash-clean");
   if (tBtn) tBtn.textContent = `Clean Page Selected (${countChecked(".trash-cb")})`;
+  const hBtn = document.getElementById("btn-history-restore-selected");
+  if (hBtn) hBtn.textContent = `Restore Selected (${countChecked(".hist-cb")})`;
 }
 
 async function loadDuplicates() {
@@ -661,14 +683,185 @@ async function loadQuarantineAndSettings() {
 
   document.querySelectorAll(".btn-restore-q").forEach((b) => {
     b.addEventListener("click", async () => {
-      await api("/api/quarantine/restore", {
+      const res = await api("/api/quarantine/restore", {
         method: "POST",
         body: JSON.stringify({ items: [{ q_path: b.dataset.q, restore_target: b.dataset.r }] }),
       });
-      showToast("File restored from quarantine.");
+      if (res.errors && res.errors.length) {
+        showToast(`Restore warning: ${res.errors[0]}`);
+      } else {
+        showToast("File restored from quarantine.");
+      }
       loadQuarantineAndSettings();
       loadOverview();
     });
+  });
+}
+
+function describeActionType(atype) {
+  const labels = {
+    cleanup_quarantine: { text: "Quarantined", cls: "warn" },
+    quarantine: { text: "Quarantined", cls: "warn" },
+    cleanup_delete: { text: "Deleted", cls: "danger" },
+    cleanup_quarantine_strict_delete: { text: "Strict Deleted", cls: "danger" },
+    cleanup_delete_strict_delete: { text: "Strict Deleted", cls: "danger" },
+    encode_video: { text: "Video Encoded", cls: "" },
+    encode_video_strict_delete: { text: "Video Encoded (Strict)", cls: "" },
+    encode_image: { text: "Image Compressed", cls: "" },
+    encode_image_strict_delete: { text: "Image Compressed (Strict)", cls: "" },
+    hardlink: { text: "NTFS Hardlink", cls: "ok" },
+    restore_quarantine: { text: "Restored File", cls: "ok" },
+    restore_encode: { text: "Reverted Encode", cls: "ok" },
+    restore_hardlink: { text: "Unlinked Copy", cls: "ok" },
+    quarantine_purge: { text: "Rolling Purge", cls: "offline" },
+    quarantine_flush: { text: "Quarantine Flushed", cls: "offline" },
+  };
+  return labels[atype] || { text: atype, cls: "offline" };
+}
+
+function describeHistoryState(item) {
+  const map = {
+    in_quarantine: { text: "In Quarantine", cls: "warn" },
+    encoded_revertible: { text: "Revertible", cls: "" },
+    hardlink_active: { text: "Hardlink Active", cls: "ok" },
+    restored: { text: "Restored", cls: "ok" },
+    purged: { text: "Purged", cls: "offline" },
+    strict_deleted: { text: "Permanent Delete", cls: "danger" },
+    volume_offline: { text: "Drive Offline", cls: "offline" },
+    backup_missing: { text: "Backup Missing", cls: "offline" },
+    already_unlinked: { text: "Already Unlinked", cls: "offline" },
+    restore_record: { text: "Restore Log", cls: "ok" },
+    purge_record: { text: "Purge Log", cls: "offline" },
+  };
+  return map[item.state_label] || { text: item.status || "done", cls: "offline" };
+}
+
+async function restoreHistoryIds(actionIds, summaryLabel = "") {
+  if (!actionIds.length) {
+    showToast("Select at least one restorable entry.");
+    return;
+  }
+  const msg = summaryLabel || `Undo/restore ${actionIds.length} selected change(s)? Encoded replacements will be swapped back with their originals from quarantine.`;
+  const ok = await confirmModal("Restore / Undo Changes?", msg, "Restore");
+  if (!ok) return;
+
+  let res = await api("/api/history/restore", {
+    method: "POST",
+    body: JSON.stringify({ action_ids: actionIds, remove_encoded: true, conflict_mode: "error" }),
+  });
+
+  if (res.errors && res.errors.some((e) => e.includes("already exists"))) {
+    const renameOk = await confirmModal(
+      "Destination Already Exists",
+      `${res.errors[0]}\nRestore conflicting file(s) with a "(restored N)" suffix instead?`,
+      "Restore with Rename"
+    );
+    if (renameOk) {
+      const failedIds = (res.results || []).filter((r) => !r.ok).map((r) => r.action_id);
+      res = await api("/api/history/restore", {
+        method: "POST",
+        body: JSON.stringify({ action_ids: failedIds, remove_encoded: true, conflict_mode: "rename" }),
+      });
+    }
+  }
+
+  if (res.errors && res.errors.length) {
+    showToast(`Restored ${res.restored || 0}; error: ${res.errors[0]}`);
+  } else {
+    showToast(`Restored ${res.restored} change(s) successfully.`);
+  }
+  loadHistory();
+  loadOverview();
+}
+
+async function loadHistory() {
+  const params = new URLSearchParams({
+    limit: PAGE_SIZE,
+    offset: state.historyOffset,
+  });
+  if (state.volumeId) params.set("volume_id", state.volumeId);
+  const actionType = document.getElementById("history-action-filter").value;
+  const statusFilter = document.getElementById("history-status-filter").value;
+  const search = document.getElementById("history-search").value.trim();
+  if (actionType) params.set("action_type", actionType);
+  if (statusFilter) params.set("status", statusFilter);
+  if (search) params.set("q", search);
+
+  const data = await api(`/api/history?${params}`);
+  const s = data.summary || {};
+  document.getElementById("history-summary").textContent =
+    `${data.total_items} matching log(s) · Total logged: ${s.total_actions || 0} · Restorable: ${s.restorable_count || 0} · Restored: ${s.restored_count || 0} · Net saved: ${fmtBytes(s.net_saved_bytes || 0)}`;
+
+  const tbody = document.getElementById("history-tbody");
+  if (!data.items.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">No history entries match the current filters.</td></tr>`;
+    renderPager("history-pager", 0, 0, PAGE_SIZE, () => {});
+    updatePageCounts();
+    return;
+  }
+
+  tbody.innerHTML = data.items.map((it, idx) => {
+    const d = it.parsed_details || {};
+    const actBadge = describeActionType(it.action_type);
+    const stBadge = describeHistoryState(it);
+    const deferCls = idx >= 12 ? "deferred-row" : "";
+
+    let detailLine = "";
+    if (d.final_path) {
+      const qual = d.ssim ? ` · SSIM ${d.ssim}` : (d.vmaf ? ` · VMAF ${Number(d.vmaf).toFixed(1)}` : "");
+      const enc = d.encoder || d.target_format || "";
+      detailLine = `<div class="muted" style="font-size:0.76rem">Output (${esc(enc)}${esc(qual)}): ${esc(d.final_path)}</div>`;
+    } else if (it.dest_path && it.action_type === "hardlink") {
+      detailLine = `<div class="muted" style="font-size:0.76rem">Linked to keeper: ${esc(it.dest_path)}</div>`;
+    } else if (it.dest_path && it.action_type.startsWith("restore")) {
+      const rem = d.removed_encoded_path ? ` · Removed encoded: ${d.removed_encoded_path}` : "";
+      detailLine = `<div class="muted" style="font-size:0.76rem">Restored to: ${esc(it.dest_path)}${esc(rem)}</div>`;
+    } else if (it.dest_path) {
+      detailLine = `<div class="muted" style="font-size:0.76rem">Backup: ${esc(it.dest_path)}</div>`;
+    }
+
+    const sizeTxt = it.bytes_before
+      ? `${fmtBytes(it.bytes_before)} &rarr; ${fmtBytes(it.bytes_after)}`
+      : (it.bytes_after ? fmtBytes(it.bytes_after) : "—");
+    const savedLine = it.bytes_saved > 0
+      ? `<span class="bpp">Saved ${fmtBytes(it.bytes_saved)}</span>`
+      : "";
+
+    const extraTs = it.restored_at
+      ? `<div class="muted" style="font-size:0.74rem">Restored ${esc(fmtDateTime(it.restored_at))}</div>`
+      : (it.purged_at ? `<div class="muted" style="font-size:0.74rem">Purged ${esc(fmtDateTime(it.purged_at))}</div>` : "");
+
+    return `
+      <tr class="${deferCls}">
+        <td><input type="checkbox" class="hist-cb" value="${it.id}" ${it.can_restore ? "" : "disabled"}></td>
+        <td><div class="meta-stack"><span>${esc(fmtDateTime(it.created_at))}</span><span class="bpp">${esc(it.drive_letter || "")} ${esc(it.volume_label || it.volume_id || "")}</span></div></td>
+        <td><span class="badge ${actBadge.cls}">${esc(actBadge.text)}</span></td>
+        <td>${splitPathSpan(it.source_path)}${detailLine}</td>
+        <td><div class="meta-stack"><strong>${sizeTxt}</strong>${savedLine}</div></td>
+        <td><span class="badge ${stBadge.cls}">${esc(stBadge.text)}</span>${extraTs}</td>
+        <td>${it.can_restore ? `<button type="button" class="btn ghost small btn-hist-restore" data-id="${it.id}" data-type="${esc(it.action_type)}">Undo / Restore</button>` : `<span class="muted">—</span>`}</td>
+      </tr>
+    `;
+  }).join("");
+
+  tbody.querySelectorAll(".hist-cb").forEach((cb) => cb.addEventListener("change", updatePageCounts));
+  tbody.querySelectorAll(".btn-hist-restore").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const aid = Number(btn.dataset.id);
+      const atype = btn.dataset.type || "";
+      const prompt = atype.startsWith("encode_")
+        ? "Restore the original file from quarantine and remove the encoded replacement?"
+        : (atype === "hardlink"
+          ? "Break this NTFS hardlink and restore an independent file copy?"
+          : "Restore this file from quarantine back to its original path?");
+      restoreHistoryIds([aid], prompt);
+    });
+  });
+
+  updatePageCounts();
+  renderPager("history-pager", data.total_items, state.historyOffset, PAGE_SIZE, (next) => {
+    state.historyOffset = next;
+    loadHistory();
   });
 }
 
@@ -774,6 +967,7 @@ function refreshActiveTab() {
     case "videos": return loadVideos();
     case "images": return loadImages();
     case "diagnostics": return loadDiagnostics();
+    case "history": return loadHistory();
     case "quarantine": return loadQuarantineAndSettings();
   }
 }
@@ -877,28 +1071,30 @@ async function runCleanup(selector, mode = "quarantine") {
   loadOverview();
 }
 
+function switchTab(target) {
+  state.activeTab = target;
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const active = b.dataset.tab === target;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    const active = p.id === `tab-${target}`;
+    p.classList.toggle("is-active", active);
+    p.classList.toggle("inactive", !active);
+  });
+  refreshActiveTab();
+}
+
 function wireEvents() {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      state.activeTab = target;
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("is-active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      document.querySelectorAll(".tab-panel").forEach((p) => {
-        const active = p.id === `tab-${target}`;
-        p.classList.toggle("is-active", active);
-        p.classList.toggle("inactive", !active);
-      });
-      refreshActiveTab();
-    });
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
+  document.getElementById("btn-overview-history").addEventListener("click", () => switchTab("history"));
 
   document.getElementById("volume-filter").addEventListener("change", (e) => {
     state.volumeId = e.target.value;
-    state.dupesOffset = state.similarOffset = state.trashOffset = state.videosOffset = state.imagesOffset = 0;
+    state.dupesOffset = state.similarOffset = state.trashOffset = state.videosOffset = state.imagesOffset = state.historyOffset = 0;
     refreshActiveTab();
   });
 
@@ -1115,6 +1311,37 @@ function wireEvents() {
   });
 
   document.getElementById("btn-diag-refresh").addEventListener("click", loadDiagnostics);
+
+  let histTimer = null;
+  document.getElementById("history-search").addEventListener("input", () => {
+    clearTimeout(histTimer);
+    histTimer = setTimeout(() => { state.historyOffset = 0; loadHistory(); }, 250);
+  });
+  document.getElementById("history-action-filter").addEventListener("change", () => { state.historyOffset = 0; loadHistory(); });
+  document.getElementById("history-status-filter").addEventListener("change", () => { state.historyOffset = 0; loadHistory(); });
+  document.getElementById("btn-history-select-restorable").addEventListener("click", () => {
+    document.querySelectorAll(".hist-cb").forEach((c) => { if (!c.disabled) c.checked = true; });
+    updatePageCounts();
+  });
+  document.getElementById("btn-history-deselect").addEventListener("click", () => {
+    document.querySelectorAll(".hist-cb").forEach((c) => { c.checked = false; });
+    updatePageCounts();
+  });
+  document.getElementById("btn-history-restore-selected").addEventListener("click", () => {
+    const ids = Array.from(document.querySelectorAll(".hist-cb")).filter((c) => c.checked).map((c) => Number(c.value));
+    restoreHistoryIds(ids);
+  });
+  document.getElementById("btn-history-export").addEventListener("click", () => {
+    const params = new URLSearchParams({ format: "csv" });
+    if (state.volumeId) params.set("volume_id", state.volumeId);
+    const actionType = document.getElementById("history-action-filter").value;
+    const statusFilter = document.getElementById("history-status-filter").value;
+    const search = document.getElementById("history-search").value.trim();
+    if (actionType) params.set("action_type", actionType);
+    if (statusFilter) params.set("status", statusFilter);
+    if (search) params.set("q", search);
+    window.location.href = `/api/history/export?${params}`;
+  });
   document.getElementById("btn-clear-whitelist").addEventListener("click", async () => {
     const ok = await confirmModal("Clear All Whitelists?", "Remove all whitelisted duplicate blocks, version families, and ignored folders?", "Clear Whitelists");
     if (!ok) return;

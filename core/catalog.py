@@ -345,7 +345,9 @@ class CatalogDB:
                     bytes_after INTEGER NOT NULL DEFAULT 0,
                     bytes_saved INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'done',
-                    details TEXT NOT NULL DEFAULT '{}'
+                    details TEXT NOT NULL DEFAULT '{}',
+                    restored_at REAL,
+                    purged_at REAL
                 );
                 """
             )
@@ -356,6 +358,20 @@ class CatalogDB:
                 conn.execute("ALTER TABLE volumes ADD COLUMN media_type TEXT NOT NULL DEFAULT ''")
             if "disk_model" not in cols:
                 conn.execute("ALTER TABLE volumes ADD COLUMN disk_model TEXT NOT NULL DEFAULT ''")
+
+            action_cols = {r["name"] for r in conn.execute("PRAGMA table_info(actions_log)").fetchall()}
+            if "restored_at" not in action_cols:
+                conn.execute("ALTER TABLE actions_log ADD COLUMN restored_at REAL")
+            if "purged_at" not in action_cols:
+                conn.execute("ALTER TABLE actions_log ADD COLUMN purged_at REAL")
+
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_actions_created ON actions_log(created_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_actions_type_vol ON actions_log(action_type, volume_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_actions_dest ON actions_log(dest_path);
+                """
+            )
 
     def upsert_volume(self, vol: VolumeInfo) -> None:
         now = time.time()
@@ -541,10 +557,11 @@ class CatalogDB:
         bytes_after: int = 0,
         status: str = "done",
         details: dict[str, Any] | None = None,
-    ) -> None:
-        saved = max(0, bytes_before - bytes_after)
+        bytes_saved: int | None = None,
+    ) -> int:
+        saved = max(0, bytes_before - bytes_after) if bytes_saved is None else int(bytes_saved)
         with self._write_lock, self.connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO actions_log (
                     created_at, action_type, volume_id, source_path, dest_path,
@@ -562,5 +579,238 @@ class CatalogDB:
                     saved,
                     status,
                     json.dumps(details or {}),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_action(self, action_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM actions_log WHERE id = ?", (action_id,)).fetchone()
+        return dict(row) if row else None
+
+    def mark_action_restored(self, action_id: int, restored_at: float | None = None) -> None:
+        ts = time.time() if restored_at is None else restored_at
+        with self._write_lock, self.connect() as conn:
+            conn.execute(
+                "UPDATE actions_log SET status = 'restored', restored_at = ? WHERE id = ?",
+                (ts, action_id),
+            )
+
+    def mark_quarantine_purged(self, dest_path: str, purged_at: float | None = None) -> int:
+        """Mark any active action whose quarantined backup matches dest_path as purged."""
+        ts = time.time() if purged_at is None else purged_at
+        with self._write_lock, self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE actions_log
+                SET status = 'purged', purged_at = ?
+                WHERE dest_path = ? AND status = 'done'
+                """,
+                (ts, dest_path),
+            )
+            return int(cur.rowcount)
+
+    def query_actions(
+        self,
+        volume_id: str | None = None,
+        action_filter: str = "",
+        status_filter: str = "",
+        search: str = "",
+        limit: int = 40,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return paginated action history plus aggregate counts."""
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if volume_id:
+            clauses.append("a.volume_id = ?")
+            params.append(volume_id)
+
+        af = action_filter.strip()
+        if af == "cleanup_quarantine":
+            clauses.append("a.action_type IN ('cleanup_quarantine', 'quarantine')")
+        elif af == "cleanup_delete":
+            clauses.append("a.action_type LIKE '%_strict_delete' OR a.action_type = 'cleanup_delete'")
+        elif af == "encode_video":
+            clauses.append("a.action_type IN ('encode_video', 'encode_video_strict_delete')")
+        elif af == "encode_image":
+            clauses.append("a.action_type IN ('encode_image', 'encode_image_strict_delete')")
+        elif af == "hardlink":
+            clauses.append("a.action_type = 'hardlink'")
+        elif af == "restore":
+            clauses.append("a.action_type LIKE 'restore%'")
+        elif af == "purge":
+            clauses.append("a.action_type IN ('quarantine_purge', 'quarantine_flush')")
+        elif af:
+            clauses.append("a.action_type = ?")
+            params.append(af)
+
+        sf = status_filter.strip()
+        if sf == "restorable":
+            clauses.append(
+                "a.status = 'done' AND a.action_type IN ('cleanup_quarantine', 'quarantine', 'encode_video', 'encode_image', 'hardlink')"
+            )
+        elif sf in ("done", "restored", "purged"):
+            clauses.append("a.status = ?")
+            params.append(sf)
+
+        q = search.strip()
+        if q:
+            like = f"%{q}%"
+            clauses.append("(a.source_path LIKE ? OR a.dest_path LIKE ? OR a.details LIKE ?)")
+            params.extend([like, like, like])
+
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM actions_log a {where}",
+                params,
+            ).fetchone()
+            summary_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_actions,
+                    SUM(CASE WHEN status = 'done' AND action_type IN ('cleanup_quarantine', 'quarantine', 'encode_video', 'encode_image', 'hardlink') THEN 1 ELSE 0 END) AS restorable_count,
+                    SUM(CASE WHEN status = 'restored' THEN 1 ELSE 0 END) AS restored_count,
+                    SUM(CASE WHEN status = 'purged' THEN 1 ELSE 0 END) AS purged_count,
+                    COALESCE(SUM(CASE WHEN status != 'restored' THEN bytes_saved ELSE 0 END), 0) AS net_saved_bytes
+                FROM actions_log
+                """
+            ).fetchone()
+            rows = conn.execute(
+                f"""
+                SELECT a.*, v.label AS volume_label, v.drive_letter, v.root_path AS volume_root
+                FROM actions_log a
+                LEFT JOIN volumes v ON v.volume_id = a.volume_id
+                {where}
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+        return {
+            "items": [dict(r) for r in rows],
+            "total_items": int(total_row["cnt"]) if total_row else 0,
+            "summary": {
+                "total_actions": int(summary_row["total_actions"] or 0) if summary_row else 0,
+                "restorable_count": int(summary_row["restorable_count"] or 0) if summary_row else 0,
+                "restored_count": int(summary_row["restored_count"] or 0) if summary_row else 0,
+                "purged_count": int(summary_row["purged_count"] or 0) if summary_row else 0,
+                "net_saved_bytes": int(summary_row["net_saved_bytes"] or 0) if summary_row else 0,
+            },
+        }
+
+    def upsert_restored_file(
+        self,
+        *,
+        volume_id: str,
+        rel_path: str,
+        category: str,
+        size: int,
+        mtime_ns: int,
+        ctime_ns: int,
+        atime_ns: int,
+        partial_hash: str | None = None,
+        full_hash: str | None = None,
+        media_meta: str = "{}",
+        media_status: str = "pending",
+        file_id: int | None = None,
+    ) -> None:
+        """Restore or re-index a file row in the catalog after an undo/restore operation."""
+        p = Path(rel_path)
+        parent_rel = "" if str(p.parent) in ("", ".") else str(p.parent)
+        filename = p.name
+        ext = p.suffix.lower()
+        with self._write_lock, self.connect() as conn:
+            latest_scan = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS sid FROM scans WHERE volume_id = ?",
+                (volume_id,),
+            ).fetchone()
+            scan_id = int(latest_scan["sid"]) if latest_scan else 0
+            if file_id is not None:
+                existing = conn.execute("SELECT id FROM files WHERE id = ?", (file_id,)).fetchone()
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE files
+                        SET volume_id = ?,
+                            rel_path = ?,
+                            parent_rel = ?,
+                            filename = ?,
+                            ext = ?,
+                            category = ?,
+                            size = ?,
+                            mtime_ns = ?,
+                            ctime_ns = ?,
+                            atime_ns = ?,
+                            partial_hash = ?,
+                            full_hash = ?,
+                            media_meta = ?,
+                            bloat_score = 0,
+                            est_saved_bytes = 0,
+                            media_status = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            volume_id,
+                            rel_path,
+                            parent_rel,
+                            filename,
+                            ext,
+                            category,
+                            size,
+                            mtime_ns,
+                            ctime_ns,
+                            atime_ns,
+                            partial_hash,
+                            full_hash,
+                            media_meta,
+                            media_status,
+                            file_id,
+                        ),
+                    )
+                    return
+            conn.execute(
+                """
+                INSERT INTO files (
+                    volume_id, rel_path, parent_rel, filename, ext, category,
+                    size, mtime_ns, ctime_ns, atime_ns, partial_hash, full_hash,
+                    media_meta, media_status, last_scan_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(volume_id, rel_path) DO UPDATE SET
+                    parent_rel = excluded.parent_rel,
+                    filename = excluded.filename,
+                    ext = excluded.ext,
+                    category = excluded.category,
+                    size = excluded.size,
+                    mtime_ns = excluded.mtime_ns,
+                    ctime_ns = excluded.ctime_ns,
+                    atime_ns = excluded.atime_ns,
+                    partial_hash = excluded.partial_hash,
+                    full_hash = excluded.full_hash,
+                    media_meta = excluded.media_meta,
+                    bloat_score = 0,
+                    est_saved_bytes = 0,
+                    media_status = excluded.media_status
+                """,
+                (
+                    volume_id,
+                    rel_path,
+                    parent_rel,
+                    filename,
+                    ext,
+                    category,
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    atime_ns,
+                    partial_hash,
+                    full_hash,
+                    media_meta,
+                    media_status,
+                    scan_id,
                 ),
             )

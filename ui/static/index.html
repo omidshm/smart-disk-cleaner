@@ -104,6 +104,7 @@
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="videos">Videos (AV1/HEVC)</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="images">Images (HEIC/WebP/AVIF)</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="diagnostics">Diagnostics</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="history">Change History</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="quarantine">Quarantine &amp; Settings</button>
   </nav>
 
@@ -127,7 +128,10 @@
           <div id="folders-list" class="stack-list"></div>
         </div>
         <div class="panel-card">
-          <h2>Recent Actions</h2>
+          <div class="card-head-row">
+            <h2>Recent Actions</h2>
+            <button type="button" class="btn ghost small" id="btn-overview-history">View Full History</button>
+          </div>
           <div id="actions-list" class="stack-list"></div>
         </div>
       </div>
@@ -355,6 +359,57 @@
         </div>
       </div>
       <div id="diag-grid" class="diag-grid"></div>
+    </section>
+
+    <!-- CHANGE HISTORY -->
+    <section id="tab-history" class="tab-panel inactive">
+      <div class="toolbar">
+        <div class="toolbar-info">
+          <h2 id="history-table-title">Change History &amp; Rollback</h2>
+          <p id="history-summary" class="muted">Persistent audit log of all file cleanups, encodes, hardlinks, purges, and restores.</p>
+        </div>
+        <div class="toolbar-actions wrap">
+          <input type="search" id="history-search" placeholder="Search path or filename…" aria-label="Search history">
+          <select id="history-action-filter" aria-label="Filter by action type">
+            <option value="">All Actions</option>
+            <option value="cleanup_quarantine">Quarantined Cleanups</option>
+            <option value="cleanup_delete">Permanent Deletes</option>
+            <option value="encode_video">Video Encodes</option>
+            <option value="encode_image">Image Compressions</option>
+            <option value="hardlink">NTFS Hardlinks</option>
+            <option value="restore">Restores / Undos</option>
+            <option value="purge">Quarantine Purges / Flushes</option>
+          </select>
+          <select id="history-status-filter" aria-label="Filter by status">
+            <option value="">All Statuses</option>
+            <option value="restorable">Restorable Only</option>
+            <option value="done">Active (Done)</option>
+            <option value="restored">Restored</option>
+            <option value="purged">Purged / Evicted</option>
+          </select>
+          <button type="button" class="btn ghost" id="btn-history-select-restorable">Select Restorable (Page)</button>
+          <button type="button" class="btn ghost" id="btn-history-deselect">Clear Selection</button>
+          <button type="button" class="btn primary" id="btn-history-restore-selected">Restore Selected (0)</button>
+          <button type="button" class="btn ghost" id="btn-history-export">Export CSV</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="history-table-title" class="table-wrapper">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th style="width:44px">Pick</th>
+              <th style="width:158px">Time</th>
+              <th style="width:142px">Action</th>
+              <th>Original File &amp; Change Details</th>
+              <th style="width:155px">Size Change</th>
+              <th style="width:165px">Status</th>
+              <th style="width:118px">Undo / Restore</th>
+            </tr>
+          </thead>
+          <tbody id="history-tbody"></tbody>
+        </table>
+      </div>
+      <div class="pager" id="history-pager"></div>
     </section>
 
     <!-- QUARANTINE & SETTINGS -->

@@ -190,6 +190,12 @@ def compress_single_image(
     if final_path != src_path and final_path.exists():
         final_path = src_path.with_name(f"{src_path.stem}_opt{target_ext}")
 
+    vol_root = Path(row["root_path"])
+    try:
+        new_rel = str(final_path.relative_to(vol_root))
+    except ValueError:
+        new_rel = row["rel_path"]
+
     dispose_original(
         src_path=src_path,
         volume_id=row["volume_id"],
@@ -197,22 +203,22 @@ def compress_single_image(
         settings=settings,
         db=db,
         action_type="encode_image",
+        bytes_after=new_size,
         extra_details={
+            "file_id": file_id,
+            "category": row["category"],
             "target_format": target_fmt,
             "profile": profile,
             "ssim": ssim_val,
             "new_size": new_size,
+            "final_path": str(final_path),
+            "new_rel_path": new_rel,
+            "orig_media_meta": row["media_meta"] or "{}",
         },
     )
 
     shutil.move(str(temp_out), str(final_path))
     copy_timestamps(src_stat, final_path)
-
-    vol_root = Path(row["root_path"])
-    try:
-        new_rel = str(final_path.relative_to(vol_root))
-    except ValueError:
-        new_rel = row["rel_path"]
 
     out_meta = inspect_image(final_path, new_size) or {}
     with db._write_lock, db.connect() as conn:

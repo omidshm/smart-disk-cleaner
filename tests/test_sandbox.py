@@ -657,6 +657,178 @@ class SmartDiskCleanerSandboxTest(unittest.TestCase):
             "clip_encoded.av1_nvenc.mp4",
         )
 
+    def test_change_history_and_restore_workflows(self) -> None:
+        from unittest.mock import patch
+
+        hist_dir = self.disk_a / "HistTest"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Duplicate pair for hardlink + extra junk for quarantine & strict delete + conflict test
+        payload = b"HISTORY-DUP-DATA-" * 400
+        keeper = hist_dir / "keep_doc.bin"
+        dup_hl = hist_dir / "dup_hardlink.bin"
+        junk_q = hist_dir / "old_installer_setup.exe"
+        junk_del = hist_dir / "strict_temp.tmp"
+        conflict_q = hist_dir / "conflict_item.txt"
+        keeper.write_bytes(payload)
+        dup_hl.write_bytes(payload)
+        junk_q.write_bytes(b"installer-bytes" * 300)
+        junk_del.write_bytes(b"temp-bytes" * 200)
+        conflict_q.write_bytes(b"original-conflict-content")
+
+        # 2. Bloated image (BMP -> WebP) + bloated video (AVI -> MP4)
+        bmp_img = hist_dir / "photo_hist.bmp"
+        _make_textured_image(bmp_img, (900, 700), "BMP")
+        avi_vid = hist_dir / "clip_hist.avi"
+        _make_test_video(avi_vid, codec="mjpeg", duration=2, extra=["-q:v", "2"])
+
+        scan_directory(hist_dir, self.db, self.settings, volume_override=self.vol_a)
+        analyze_images_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+        analyze_videos_in_catalog(self.db, volume_id=self.vol_a.volume_id, min_size_bytes=10_000)
+
+        with self.db.connect() as conn:
+            id_map = {
+                r["filename"]: int(r["id"])
+                for r in conn.execute("SELECT id, filename FROM files WHERE volume_id = ?", (self.vol_a.volume_id,)).fetchall()
+            }
+
+        # Compress image and encode video directly (verified swap -> quarantine)
+        res_img = compress_single_image(id_map["photo_hist.bmp"], self.db, self.settings, format_override="webp")
+        self.assertEqual(res_img["status"], "encoded")
+        webp_path = Path(res_img["new_path"])
+        self.assertTrue(webp_path.exists())
+        self.assertFalse(bmp_img.exists())
+
+        res_vid = encode_single_video(id_map["clip_hist.avi"], self.db, self.settings, encoder_override="av1_nvenc", profile_override="near_original")
+        self.assertEqual(res_vid["status"], "encoded")
+        mp4_path = Path(res_vid["new_path"])
+        self.assertTrue(mp4_path.exists())
+        self.assertFalse(avi_vid.exists())
+
+        with patch("config.CleanerSettings.load", return_value=self.settings), \
+             patch("config.CleanerSettings.save", lambda s: s.to_dict()):
+            server = start_ui_server(host="127.0.0.1", port=0, db_path=self.db_path, dry_run_power=True)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+
+            def get_json(ep: str) -> dict:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{ep}", timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            def post_json(ep: str, body: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ep}",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            try:
+                # Quarantine cleanup + strict delete + hardlink via HTTP
+                res_q = post_json("/api/files/cleanup", {
+                    "file_ids": [id_map["old_installer_setup.exe"], id_map["conflict_item.txt"]],
+                    "mode": "quarantine",
+                })
+                self.assertEqual(res_q["processed"], 2)
+                self.assertFalse(junk_q.exists())
+
+                res_del = post_json("/api/files/cleanup", {
+                    "file_ids": [id_map["strict_temp.tmp"]],
+                    "mode": "delete",
+                })
+                self.assertEqual(res_del["processed"], 1)
+                self.assertFalse(junk_del.exists())
+
+                res_hl = post_json("/api/files/cleanup", {
+                    "file_ids": [id_map["dup_hardlink.bin"]],
+                    "mode": "hardlink",
+                    "keeper_map": {str(id_map["dup_hardlink.bin"]): id_map["keep_doc.bin"]},
+                })
+                self.assertEqual(res_hl["processed"], 1)
+                self.assertEqual(os.stat(dup_hl).st_ino, os.stat(keeper).st_ino)
+
+                # Query full history & verify recorded details
+                hist_all = get_json("/api/history?limit=50")
+                by_src = {Path(it["source_path"]).name: it for it in hist_all["items"]}
+                self.assertIn("old_installer_setup.exe", by_src)
+                self.assertEqual(by_src["old_installer_setup.exe"]["state_label"], "in_quarantine")
+                self.assertTrue(by_src["old_installer_setup.exe"]["can_restore"])
+
+                self.assertEqual(by_src["strict_temp.tmp"]["state_label"], "strict_deleted")
+                self.assertFalse(by_src["strict_temp.tmp"]["can_restore"])
+
+                self.assertEqual(by_src["dup_hardlink.bin"]["state_label"], "hardlink_active")
+                self.assertTrue(by_src["dup_hardlink.bin"]["can_restore"])
+
+                self.assertEqual(by_src["photo_hist.bmp"]["state_label"], "encoded_revertible")
+                self.assertEqual(by_src["photo_hist.bmp"]["bytes_after"], res_img["bytes_after"])
+                self.assertEqual(by_src["photo_hist.bmp"]["bytes_saved"], res_img["bytes_saved"])
+
+                self.assertEqual(by_src["clip_hist.avi"]["state_label"], "encoded_revertible")
+                self.assertEqual(by_src["clip_hist.avi"]["bytes_after"], res_vid["bytes_after"])
+
+                # Restore quarantined file, hardlink, image encode, and video encode
+                restore_res = post_json("/api/history/restore", {
+                    "action_ids": [
+                        by_src["old_installer_setup.exe"]["id"],
+                        by_src["dup_hardlink.bin"]["id"],
+                        by_src["photo_hist.bmp"]["id"],
+                        by_src["clip_hist.avi"]["id"],
+                    ],
+                })
+                self.assertEqual(restore_res["restored"], 4)
+                self.assertEqual(restore_res["errors"], [])
+
+                self.assertTrue(junk_q.exists())
+                self.assertNotEqual(os.stat(dup_hl).st_ino, os.stat(keeper).st_ino)
+                self.assertEqual(dup_hl.read_bytes(), payload)
+                self.assertTrue(bmp_img.exists())
+                self.assertFalse(webp_path.exists())
+                self.assertTrue(avi_vid.exists())
+                self.assertFalse(mp4_path.exists())
+
+                # Conflict test: create a different file at conflict_item.txt, verify error mode then rename mode
+                conflict_q.write_bytes(b"new-occupant")
+                cid = by_src["conflict_item.txt"]["id"]
+                err_res = post_json("/api/history/restore", {"action_ids": [cid], "conflict_mode": "error"})
+                self.assertEqual(err_res["restored"], 0)
+                self.assertTrue(any("already exists" in e for e in err_res["errors"]))
+
+                ren_res = post_json("/api/history/restore", {"action_ids": [cid], "conflict_mode": "rename"})
+                self.assertEqual(ren_res["restored"], 1)
+                self.assertEqual(conflict_q.read_bytes(), b"new-occupant")
+                renamed_path = Path(ren_res["results"][0]["restored_path"])
+                self.assertTrue(renamed_path.exists())
+                self.assertEqual(renamed_path.read_bytes(), b"original-conflict-content")
+
+                # Re-quarantine junk_q then flush quarantine -> verify purge is logged & marks original purged
+                with self.db.connect() as conn:
+                    junk_id = int(conn.execute("SELECT id FROM files WHERE filename = 'old_installer_setup.exe'").fetchone()["id"])
+                post_json("/api/files/cleanup", {"file_ids": [junk_id], "mode": "quarantine"})
+                flush_res = post_json("/api/quarantine/flush", {})
+                self.assertGreater(flush_res["freed_bytes"], 0)
+
+                hist_purged = get_json("/api/history?status=purged")
+                self.assertGreaterEqual(hist_purged["total_items"], 1)
+                self.assertEqual(hist_purged["items"][0]["state_label"], "purged")
+
+                # Filter & CSV export check
+                hist_restores = get_json("/api/history?action_type=restore&q=clip_hist")
+                self.assertEqual(hist_restores["total_items"], 1)
+                self.assertEqual(hist_restores["items"][0]["action_type"], "restore_encode")
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/history/export?format=csv", timeout=10) as csv_resp:
+                    self.assertEqual(csv_resp.status, 200)
+                    csv_text = csv_resp.read().decode("utf-8")
+                    self.assertIn("action_type,status", csv_text)
+                    self.assertIn("quarantine_flush", csv_text)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

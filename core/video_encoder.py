@@ -314,6 +314,11 @@ def encode_single_video(
     # Preserve timestamps and perform atomic swap
     copy_timestamps(src_stat, temp_out)
     final_path = _build_encoded_output_path(src_path, encoder, container)
+    vol_root = Path(row["root_path"])
+    try:
+        new_rel = str(final_path.relative_to(vol_root))
+    except ValueError:
+        new_rel = row["rel_path"]
 
     dispose_original(
         src_path=src_path,
@@ -322,22 +327,23 @@ def encode_single_video(
         settings=settings,
         db=db,
         action_type="encode_video",
+        bytes_after=new_size,
         extra_details={
+            "file_id": file_id,
+            "category": row["category"],
             "encoder": encoder,
             "profile": profile,
+            "container": container,
             "vmaf": vmaf_score,
             "new_size": new_size,
+            "final_path": str(final_path),
+            "new_rel_path": new_rel,
+            "orig_media_meta": row["media_meta"] or "{}",
         },
     )
 
     shutil.move(str(temp_out), str(final_path))
     copy_timestamps(src_stat, final_path)
-
-    vol_root = Path(row["root_path"])
-    try:
-        new_rel = str(final_path.relative_to(vol_root))
-    except ValueError:
-        new_rel = row["rel_path"]
 
     with db._write_lock, db.connect() as conn:
         conn.execute(

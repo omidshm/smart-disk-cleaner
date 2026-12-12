@@ -576,3 +576,25 @@ dialog h1 { margin: 0 0 0.5rem; font-size: 1.1rem; }
 .diag-metric strong { font-size: 0.88rem; }
 .diag-parts { display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center; }
 .diag-warnings { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+
+@container (width < 640px) {
+  .history-table {
+    --label-1: "Pick";
+    --label-2: "Time";
+    --label-3: "Action";
+    --label-4: "File & Details";
+    --label-5: "Size Change";
+    --label-6: "Status";
+    --label-7: "Undo / Restore";
+  }
+  .history-table td:nth-child(n+2)::before {
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .history-table td:nth-child(2)::before { content: var(--label-2) ": "; }
+  .history-table td:nth-child(3)::before { content: var(--label-3) ": "; }
+  .history-table td:nth-child(4)::before { content: var(--label-4) ": "; }
+  .history-table td:nth-child(5)::before { content: var(--label-5) ": "; }
+  .history-table td:nth-child(6)::before { content: var(--label-6) ": "; }
+  .history-table td:nth-child(7)::before { content: var(--label-7) ": "; }
+}
